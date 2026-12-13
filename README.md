@@ -71,12 +71,11 @@ This exercise builds on a model-assisted agent that calls tools and adds policy 
 
 | Technology | Role |
 |---|---|
-| Python + FastAPI | HTTP service for the investigation agent and its tools. |
-| OpenAI Agents SDK `Runner` | Model and tool-calling loop for the exercise. |
-| Local Qwen via `llama.cpp` | Local model served through an OpenAI-compatible API. |
-| Pydantic | Validate structured tool inputs and outputs, including dates, amounts, and evidence statuses. |
+| Java + Spring Boot | Application API, investigation orchestration, and expense, evidence, and decision services. |
+| Local Node.js model-access bridge | Runs OpenAI's Sign in with ChatGPT DevKit locally for browser sign-in, protected credentials, token refresh, account model discovery, and ChatGPT-plan requests. |
+| Ollama | Local model provider, accessed through its HTTP API. |
+| Jakarta Bean Validation | Validate structured request and response data, including dates, amounts, and evidence statuses. |
 | SQLite + FTS5 | Store and search policy clauses locally, with date and scope filtering. |
-| Java + Spring Boot | Expense, evidence, and decision APIs. |
 | Drools | Keep reimbursement rules outside the model; apply them to verified facts and produce reproducible decisions. |
 
 ## Model access
@@ -90,7 +89,7 @@ The agent uses a provider-neutral model interface so its investigation workflow 
 
 Provider and model are application settings, not hard-coded agent behavior. Keep provider-specific request and response handling behind the model interface. Do not require, read, or fall back to `OPENAI_API_KEY`; the ChatGPT plan provider uses the dedicated Sign in with ChatGPT OAuth flow, not API-key authentication.
 
-For ChatGPT plan access, use OpenAI's [Sign in with ChatGPT DevKit](https://github.com/openai/sign-in-with-chatgpt-devkit) in a local Node.js process. Its local SDK owns browser sign-in, per-account profiles, protected local credential storage, token refresh, available-model discovery, and Responses requests. Keep credentials out of the FastAPI process's logs and user interface. Show a clear connected account, selected model, and sign-out action in settings. Sign-out must remove the selected local credential profile; users can also revoke the app's access from ChatGPT settings.
+For ChatGPT plan access, use OpenAI's [Sign in with ChatGPT DevKit](https://github.com/openai/sign-in-with-chatgpt-devkit) in a local Node.js process. Its local SDK owns browser sign-in, per-account profiles, protected local credential storage, token refresh, available-model discovery, and Responses requests. Keep credentials out of the Spring Boot service's logs and user interface. Show a clear connected account, selected model, and sign-out action in settings. Sign-out must remove the selected local credential profile; users can also revoke the app's access from ChatGPT settings.
 
 Example configuration:
 
@@ -109,14 +108,20 @@ For `chatgpt-plan`, the model picker is populated from the active account rather
 
 ```mermaid
 flowchart TD
-    F["Finance reviewer"] --> A["FastAPI investigation agent"]
-    A <-->|"prompts and tool requests"| M["Model access interface"]
-    M --> O["Ollama"]
-    M --> C["ChatGPT plan provider"]
-    A <-->|"policy clauses and versions"| P["Policy retrieval in SQLite"]
-    A <-->|"evidence and decisions"| J["Spring Boot expense APIs"]
-    J --> D["Policy rules engine"]
-    A --> R["Recommendation and evidence trace"]
+    F["Finance reviewer"] --> API["API: Spring Boot application endpoint"]
+    API --> A["AGENT: investigation orchestrator"]
+    A <-->|"prompt and tool requests / response"| I["MODEL ACCESS: provider interface"]
+    I --> O["PROVIDER: Ollama"]
+    I --> C["PROVIDER: ChatGPT plan via local Node.js DevKit"]
+    O --> OM["Model served by Ollama"]
+    C --> CM["Account-available ChatGPT model"]
+    A <-->|"retrieve policy clauses"| RAG["RAG TOOL: policy retrieval"]
+    RAG --> DB[("SQLite + FTS5 policy store")]
+    A -->|"invoke evidence tools"| ET["TOOLS: receipts, approvals, bookings, prior payments"]
+    ET <--> S["Spring Boot evidence APIs"]
+    A -->|"invoke decision tool with verified facts"| DT["DECISION TOOL: API"]
+    DT --> RE["RULES ENGINE: calculate amounts"]
+    A --> T["Evidence trace and recommendation"]
 ```
 
 ## Request sequence
@@ -126,28 +131,31 @@ This sequence shows how one submitted claim moves through investigation. The age
 ```mermaid
 sequenceDiagram
     actor User as Finance user
-    participant API as Investigation API
-    participant Agent as Investigation agent
-    participant Model as Selected model provider
-    participant Policy as Policy retrieval
-    participant Evidence as Evidence services
+    participant API as Spring Boot API
+    participant Agent as Agent orchestrator
+    participant Model as Selected model
+    participant RAG as RAG policy tool
+    participant Evidence as Evidence tools
+    participant Decision as Decision tool API
     participant Rules as Rules engine
 
     User->>API: Submit claim ID and employee note
     API->>Agent: Start investigation
-    Agent->>Policy: Find policy versions for dates and scope
-    Policy-->>Agent: Applicable clauses and references
-    Agent->>Model: Ask which evidence is needed next
-    Model-->>Agent: Suggested evidence lookup
+    Agent->>RAG: Retrieve policy versions by date and scope
+    RAG-->>Agent: Applicable clauses and citations
+    Agent->>Model: Request next action with available tools
+    Model-->>Agent: Tool selection and arguments
     loop Until required evidence is gathered or unavailable
-        Agent->>Evidence: Fetch receipt, approval, booking, or prior payment
+        Agent->>Evidence: Call selected evidence tool
         Evidence-->>Agent: Evidence result and explicit status
-        Agent->>Model: Provide findings and policy requirements
-        Model-->>Agent: Next lookup or investigation summary
+        Agent->>Model: Provide findings and request next action
+        Model-->>Agent: Another tool selection or ready to decide
     end
-    Agent->>Rules: Evaluate expense lines with verified facts and policy clauses
-    Rules-->>Agent: Eligible, pending, rejected amounts and rule references
-    Agent->>Model: Explain the rules result and remaining follow-up
+    Agent->>Decision: Submit verified facts and policy references
+    Decision->>Rules: Evaluate each expense line
+    Rules-->>Decision: Eligible, pending, rejected amounts and rule references
+    Decision-->>Agent: Structured decision result
+    Agent->>Model: Explain the decision and remaining follow-up
     Model-->>Agent: Finance-facing explanation
     Agent->>API: Recommendation, evidence trace, and next actions
     API-->>User: Return decision with amounts and citations
