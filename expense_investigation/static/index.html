@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Corporate Expense Investigation</title>
+  <style>
+    :root { font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #182230; background: #f4f6f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    main { width: min(720px, calc(100% - 32px)); margin: 56px auto; }
+    header { margin-bottom: 26px; }
+    h1 { margin: 0 0 8px; font-size: 26px; letter-spacing: -.02em; }
+    p { color: #526071; line-height: 1.55; }
+    .card { background: #fff; border: 1px solid #dfe4ea; border-radius: 14px; padding: 24px; box-shadow: 0 8px 28px #1822300b; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .row + .row, .field { margin-top: 20px; }
+    label { display: block; font-size: 13px; font-weight: 650; margin-bottom: 7px; }
+    select { width: 100%; padding: 11px 12px; border: 1px solid #c7d0db; border-radius: 8px; background: white; color: inherit; font: inherit; }
+    button { border: 0; border-radius: 8px; padding: 11px 16px; background: #111827; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+    button.secondary { background: #eef1f5; color: #243142; }
+    button:disabled, select:disabled { cursor: not-allowed; opacity: .55; }
+    .status { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #98a3b1; }
+    .connected .dot { background: #1f9d62; }
+    #workflow-run-status[data-status="FAILED"] { color: #b5342d; }
+    #workflow-run-status[data-status="IN_PROGRESS"] { color: #9b6b0a; }
+    .notice { margin-top: 20px; padding: 13px 15px; border-radius: 8px; background: #f1f5f9; color: #435166; font-size: 13px; line-height: 1.5; }
+    .notice.error { background: #fff1f0; color: #9f2d24; }
+    .fine-print { margin-top: 18px; font-size: 12px; }
+    .actions { display: flex; align-items: center; gap: 12px; }
+    .expense-line { margin-top: 16px; padding: 16px; border: 1px solid #e0e5eb; border-radius: 10px; }
+    .line-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .line-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .line-grid input, .line-grid select, .field input, .field textarea { width: 100%; padding: 10px 11px; border: 1px solid #c7d0db; border-radius: 8px; background: white; color: inherit; font: inherit; }
+    .line-grid label { margin: 0; }
+    .line-grid label span { display: block; margin-bottom: 6px; }
+    .checks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }
+    .checks label { display: inline-flex; align-items: center; gap: 7px; margin: 0; font-weight: 500; }
+    .checks input { width: auto; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .field { margin-top: 14px; }
+    .field textarea { min-height: 76px; resize: vertical; }
+    .totals { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 20px 0; }
+    .total { padding: 12px; border-radius: 8px; background: #f1f5f9; }
+    .total span { display: block; color: #526071; font-size: 12px; }
+    .total strong { display: block; margin-top: 5px; font-size: 18px; }
+    .decision-line { padding: 14px 0; border-top: 1px solid #e8ebef; }
+    .decision-line p { margin: 6px 0 0; font-size: 13px; }
+    .timeline-list { list-style: none; margin: 18px 0 0; padding: 0 0 0 18px; border-left: 2px solid #dbe2ea; }
+    .timeline-item { position: relative; padding: 0 0 22px 12px; }
+    .timeline-item::before { content: ""; position: absolute; width: 10px; height: 10px; border-radius: 50%; background: #8a98a9; left: -24px; top: 4px; }
+    .timeline-item[data-status="COMPLETED"]::before { background: #1f9d62; }
+    .timeline-item[data-status="IN_PROGRESS"]::before { background: #d99921; }
+    .timeline-item[data-status="FAILED"]::before { background: #c64337; }
+    .event-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: #526071; font-size: 12px; }
+    .event-type { color: #182230; font-weight: 700; }
+    .component-route { margin: 5px 0 0; color: #526071; font-size: 12px; overflow-wrap: anywhere; }
+    .component-route strong { color: #243142; }
+    .event-summary { margin: 5px 0 0; color: #243142; font-size: 14px; }
+    .event-details { margin-top: 8px; font-size: 12px; }
+    .event-details pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border-radius: 7px; background: #f5f7f9; color: #435166; }
+    .history-list { display: grid; gap: 8px; margin-top: 14px; }
+    .history-run { width: 100%; text-align: left; background: #f1f5f9; color: #243142; font-weight: 500; }
+    .history-run span { display: block; margin-top: 4px; color: #596779; font-size: 12px; }
+    .history-run span { display: block; margin-top: 4px; color: #596779; font-size: 12px; }
+    @media (max-width: 620px) { .line-grid, .form-grid, .totals { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 520px) { main { margin-top: 28px; } .card { padding: 18px; } .row { align-items: flex-start; flex-direction: column; } .line-grid, .form-grid, .totals { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Corporate Expense Investigation</h1>
+      <p>Enter or edit an expense claim, then let the agent gather evidence, retrieve policy with RAG, call tools, and calculate the decision with Python rules.</p>
+    </header>
+
+    <section class="card" aria-labelledby="claim-title" style="margin-top:20px">
+      <div class="row">
+        <div>
+          <strong id="claim-title">Investigate an expense claim</strong>
+          <p style="margin:6px 0 0;font-size:13px">Enter the policy cap and evidence state applicable to each line. Treat each hotel night separately when policy dates or caps change.</p>
+        </div>
+        <button id="add-line" class="secondary" type="button">Add expense line</button>
+      </div>
+      <form id="investigation-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="example-picker">Prefilled example</label>
+            <select id="example-picker">
+              <option value="hotel-change" selected>Hotel across a policy change</option>
+              <option value="meals-cap">Meals above daily cap</option>
+              <option value="taxi-receipt">Taxi with missing receipt</option>
+              <option value="airfare-duplicate">Airfare already reimbursed</option>
+              <option value="hotel-denied">Hotel exception denied</option>
+            </select>
+          </div>
+          <div class="field" style="align-self:end"><p id="example-summary" class="fine-print" style="margin:0"></p></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="claim-id">Claim ID</label><input id="claim-id" required maxlength="100" value="EXP-1001"></div>
+          <div class="field"><label for="employee-id">Employee ID</label><input id="employee-id" maxlength="100" placeholder="Optional"></div>
+          <div class="field"><label for="claim-currency">Currency</label><input id="claim-currency" required minlength="3" maxlength="3" pattern="[A-Za-z]{3}" value="INR"></div>
+        </div>
+        <div class="field"><label for="business-purpose">Business purpose</label><input id="business-purpose" maxlength="500" placeholder="e.g. Client visit in Mumbai"></div>
+        <div class="field"><label for="employee-note">Employee note</label><textarea id="employee-note" maxlength="4000" placeholder="Add the employee's explanation or context"></textarea></div>
+        <div id="expense-lines"></div>
+        <div class="row" style="margin-top:20px">
+          <span class="fine-print" style="margin:0">The agent uses your claim facts, sample evidence tools, SQLite policy RAG, and Python reimbursement rules.</span>
+          <button id="investigate" type="submit">Calculate decision</button>
+        </div>
+      </form>
+      <p id="investigation-notice" class="notice" role="status" aria-live="polite" hidden></p>
+      <div id="decision" hidden></div>
+    </section>
+
+    <section id="workflow-panel" class="card" aria-labelledby="workflow-title" hidden>
+      <div class="row"><strong id="workflow-title">Workflow timeline</strong><span id="workflow-run-status" class="status"></span></div>
+      <p id="workflow-run-summary" class="fine-print"></p>
+      <p class="fine-print">Workflow: Browser UI → Python Agent ↔ selected Model → claim/evidence Tools and SQLite Policy RAG → Python Rules → decision. Actual handoffs appear in the timeline.</p>
+      <ol id="workflow-events" class="timeline-list"></ol>
+    </section>
+
+    <section id="history-panel" class="card" aria-labelledby="history-title" hidden>
+      <strong id="history-title">Recent workflow runs</strong>
+      <div id="history-list" class="history-list"></div>
+    </section>
+
+    <section class="card" aria-labelledby="model-title">
+      <div class="row">
+        <div>
+          <strong id="model-title">Model access</strong>
+          <div id="connection-status" class="status" role="status" aria-live="polite"><span class="dot"></span><span id="status-label">Checking connection…</span></div>
+        </div>
+        <div class="actions">
+          <button id="connect" type="button" hidden>Continue with ChatGPT</button>
+          <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="provider">Provider</label>
+        <select id="provider">
+          <option value="chatgpt-plan">ChatGPT plan</option>
+          <option value="ollama">Ollama (local)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="model">Available model</label>
+        <select id="model" disabled><option value="">Sign in to load available models</option></select>
+      </div>
+
+      <p id="notice" class="notice" role="status" aria-live="polite">ChatGPT plan availability depends on your account, consent, workspace policy, and current usage limits.</p>
+      <p class="fine-print">Your prompt is sent to the selected provider when you make a model request. ChatGPT requests use the public Responses API with storage disabled. This app does not save prompts or copy browser cookies. Sign out removes the encrypted local credentials; to revoke the app’s authorization, also remove it in ChatGPT settings.</p>
+    </section>
+  </main>
+
+  <script>
+    const provider = document.querySelector('#provider');
+    const model = document.querySelector('#model');
+    const connect = document.querySelector('#connect');
+    const signOut = document.querySelector('#sign-out');
+    const connectionStatus = document.querySelector('#connection-status');
+    const statusLabel = document.querySelector('#status-label');
+    const notice = document.querySelector('#notice');
+    const investigationNotice = document.querySelector('#investigation-notice');
+    const lineContainer = document.querySelector('#expense-lines');
+    const decision = document.querySelector('#decision');
+    const workflowPanel = document.querySelector('#workflow-panel');
+    const workflowRunStatus = document.querySelector('#workflow-run-status');
+    const workflowRunSummary = document.querySelector('#workflow-run-summary');
+    const workflowEvents = document.querySelector('#workflow-events');
+    const historyPanel = document.querySelector('#history-panel');
+    const historyList = document.querySelector('#history-list');
+    let connected = false;
+    let lineNumber = 0;
+
+    const examples = {
+      'hotel-change': {
+        claimId: 'DEMO-HOTEL-CHANGE', employeeId: 'EMP-104', currency: 'INR',
+        businessPurpose: 'Two-night client visit across a policy change',
+        employeeNote: 'The hotel stay crossed the nightly cap change; written director approval is still pending.',
+        summary: 'Expected: INR 13,500 eligible and INR 2,000 pending.',
+        lines: [
+          { expenseId: 'HOTEL-SEP30', type: 'Hotel', date: '2026-09-30', amount: 7000, cap: 6000, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: true, approvalStatus: 'MISSING', previouslyReimbursed: false },
+          { expenseId: 'HOTEL-OCT01', type: 'Hotel', date: '2026-10-01', amount: 8500, cap: 7500, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: true, approvalStatus: 'MISSING', previouslyReimbursed: false },
+        ],
+      },
+      'meals-cap': {
+        claimId: 'DEMO-MEALS-CAP', employeeId: 'EMP-208', currency: 'INR',
+        businessPurpose: 'Customer meeting', employeeNote: 'Daily meal limit applies.',
+        summary: 'Expected: INR 1,500 eligible and INR 400 rejected.',
+        lines: [{ expenseId: 'MEAL-1900', type: 'Meals', date: '2026-10-02', amount: 1900, cap: 1500, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: false, previouslyReimbursed: false }],
+      },
+      'taxi-receipt': {
+        claimId: 'DEMO-TAXI-RECEIPT', employeeId: 'EMP-319', currency: 'INR',
+        businessPurpose: 'Airport transfer', employeeNote: 'Receipt has not been uploaded.',
+        summary: 'Expected: INR 1,200 pending until the receipt is verified.',
+        lines: [{ expenseId: 'TAXI-1200', type: 'Taxi', date: '2026-10-03', amount: 1200, cap: null, reimbursable: true, receiptRequired: true, receiptStatus: 'MISSING', approvalRequired: false, previouslyReimbursed: false }],
+      },
+      'airfare-duplicate': {
+        claimId: 'DEMO-AIRFARE-DUP', employeeId: 'EMP-407', currency: 'INR',
+        businessPurpose: 'Business trip airfare', employeeNote: 'A prior payment record matches this airfare.',
+        summary: 'Expected: INR 12,000 rejected as a duplicate.',
+        lines: [{ expenseId: 'AIR-12000', type: 'Airfare', date: '2026-10-04', amount: 12000, cap: null, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: false, previouslyReimbursed: true }],
+      },
+      'hotel-denied': {
+        claimId: 'DEMO-HOTEL-DENIED', employeeId: 'EMP-512', currency: 'INR',
+        businessPurpose: 'Hotel stay requiring an exception', employeeNote: 'Director approval for the cap excess was denied.',
+        summary: 'Expected: INR 6,000 eligible and INR 2,000 rejected.',
+        lines: [{ expenseId: 'HOTEL-8000', type: 'Hotel', date: '2026-10-05', amount: 8000, cap: 6000, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: true, approvalStatus: 'DENIED', previouslyReimbursed: false }],
+      },
+    };
+
+    function addExpenseLine(data = {}) {
+      const number = ++lineNumber;
+      const line = document.createElement('div');
+      line.className = 'expense-line';
+      line.dataset.expenseLine = '';
+      line.innerHTML = `
+        <div class="line-head"><strong>Expense line ${number}</strong><button class="secondary" type="button" data-remove-line>Remove</button></div>
+        <div class="line-grid">
+          <label><span>Expense ID</span><input data-id required maxlength="100" value="EXP-${number}"></label>
+          <label><span>Type</span><select data-type><option>Hotel</option><option>Meals</option><option>Taxi</option><option>Airfare</option><option>Other</option></select></label>
+          <label><span>Expense date</span><input data-date type="date" required></label>
+          <label><span>Claimed amount</span><input data-amount type="number" min="0.01" step="0.01" required></label>
+          <label><span>Cap rule</span><select data-cap-mode><option value="none">No cap applies</option><option value="cap">Cap applies</option></select></label>
+          <label><span>Cap amount</span><input data-cap type="number" min="0" step="0.01" placeholder="Enter cap"></label>
+          <label><span>Reimbursable</span><select data-reimbursable><option value="true">Yes</option><option value="false">No</option></select></label>
+        </div>
+        <div class="checks">
+          <label><input data-receipt-required type="checkbox"> Receipt required</label>
+          <select data-receipt-status aria-label="Receipt status"><option value="">Not required</option><option value="VERIFIED">Receipt verified</option><option value="MISSING">Receipt missing</option><option value="SOURCE_UNAVAILABLE">Receipt source unavailable</option><option value="DENIED">Receipt denied</option></select>
+          <label><input data-approval-required type="checkbox"> Exception approval required</label>
+          <select data-approval-status aria-label="Approval status"><option value="">Not required</option><option value="VERIFIED">Approval verified</option><option value="MISSING">Approval missing</option><option value="SOURCE_UNAVAILABLE">Approval source unavailable</option><option value="DENIED">Approval denied</option></select>
+          <label><input data-duplicate type="checkbox"> Previously reimbursed</label>
+        </div>`;
+      line.querySelector('[data-id]').value = data.expenseId ?? `EXP-${number}`;
+      line.querySelector('[data-type]').value = data.type ?? 'Hotel';
+      line.querySelector('[data-date]').value = data.date ?? new Date().toISOString().slice(0, 10);
+      line.querySelector('[data-amount]').value = data.amount ?? '';
+      const capMode = line.querySelector('[data-cap-mode]');
+      const capInput = line.querySelector('[data-cap]');
+      capMode.value = data.cap == null ? 'none' : 'cap';
+      capInput.value = data.cap ?? '';
+      capInput.disabled = capMode.value === 'none';
+      capInput.required = capMode.value === 'cap';
+      capMode.addEventListener('change', () => {
+        capInput.disabled = capMode.value === 'none';
+        capInput.required = capMode.value === 'cap';
+        if (capInput.disabled) capInput.value = '';
+      });
+      line.querySelector('[data-reimbursable]').value = String(data.reimbursable ?? true);
+      const receiptRequired = line.querySelector('[data-receipt-required]');
+      const receiptStatus = line.querySelector('[data-receipt-status]');
+      receiptRequired.checked = data.receiptRequired ?? false;
+      receiptStatus.value = receiptRequired.checked ? (data.receiptStatus ?? 'MISSING') : '';
+      receiptStatus.disabled = !receiptRequired.checked;
+      receiptStatus.required = receiptRequired.checked;
+      receiptRequired.addEventListener('change', () => {
+        receiptStatus.disabled = !receiptRequired.checked;
+        receiptStatus.required = receiptRequired.checked;
+        receiptStatus.value = receiptRequired.checked ? (receiptStatus.value || 'MISSING') : '';
+      });
+      const approvalRequired = line.querySelector('[data-approval-required]');
+      const approvalStatus = line.querySelector('[data-approval-status]');
+      approvalRequired.checked = data.approvalRequired ?? false;
+      approvalStatus.value = approvalRequired.checked ? (data.approvalStatus ?? 'MISSING') : '';
+      approvalStatus.disabled = !approvalRequired.checked;
+      approvalStatus.required = approvalRequired.checked;
+      approvalRequired.addEventListener('change', () => {
+        approvalStatus.disabled = !approvalRequired.checked;
+        approvalStatus.required = approvalRequired.checked;
+        approvalStatus.value = approvalRequired.checked ? (approvalStatus.value || 'MISSING') : '';
+      });
+      line.querySelector('[data-duplicate]').checked = data.previouslyReimbursed ?? false;
+      lineContainer.append(line);
+    }
+
+    function loadExample(key) {
+      const example = examples[key];
+      if (!example) return;
+      document.querySelector('#claim-id').value = example.claimId;
+      document.querySelector('#employee-id').value = example.employeeId;
+      document.querySelector('#claim-currency').value = example.currency;
+      document.querySelector('#business-purpose').value = example.businessPurpose;
+      document.querySelector('#employee-note').value = example.employeeNote;
+      lineContainer.replaceChildren();
+      lineNumber = 0;
+      example.lines.forEach(addExpenseLine);
+      decision.replaceChildren();
+      decision.hidden = true;
+      workflowPanel.hidden = true;
+      document.querySelector('#example-summary').textContent = example.summary;
+      showInvestigationNotice(example.summary);
+    }
+
+    function showNotice(message, isError = false) {
+      notice.textContent = message;
+      notice.classList.toggle('error', isError);
+    }
+
+    function showInvestigationNotice(message, isError = false) {
+      investigationNotice.hidden = !message;
+      investigationNotice.textContent = message;
+      investigationNotice.classList.toggle('error', isError);
+    }
+
+    async function request(path, options = {}) {
+      const response = await fetch(path, { cache: 'no-store', ...options });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(body.message || body.error || `Request failed (${response.status}).`);
+        error.body = body;
+        throw error;
+      }
+      return body;
+    }
+
+    function renderTimeline(events, run = {}) {
+      workflowEvents.replaceChildren();
+      workflowPanel.hidden = !events || events.length === 0;
+      if (workflowPanel.hidden) return;
+      const finalStatus = run.status || events[events.length - 1].status;
+      workflowRunStatus.textContent = finalStatus;
+      workflowRunStatus.className = `status ${finalStatus === 'COMPLETED' ? 'connected' : ''}`;
+      workflowRunStatus.dataset.status = finalStatus;
+      workflowRunSummary.textContent = `${run.summary || 'Investigation run'}${run.runId ? ` · Run ${run.runId}` : ''}`;
+
+      for (const event of events) {
+        const item = document.createElement('li');
+        item.className = 'timeline-item';
+        item.dataset.status = event.status;
+        const meta = document.createElement('div');
+        meta.className = 'event-meta';
+        const time = document.createElement('time');
+        time.dateTime = event.timestamp;
+        time.textContent = new Date(event.timestamp).toLocaleString();
+        const stage = document.createElement('span');
+        stage.textContent = event.stage;
+        const type = document.createElement('span');
+        type.className = 'event-type';
+        type.textContent = event.type.replaceAll('_', ' ');
+        const status = document.createElement('span');
+        status.textContent = event.status;
+        meta.append(time, stage, type, status);
+
+        const route = document.createElement('p');
+        route.className = 'component-route';
+        const component = document.createElement('strong');
+        component.textContent = event.componentType;
+        route.append(component, document.createTextNode(` · ${event.actor} → ${event.recipient} · recorded by ${event.recordedBy}`));
+
+        const summary = document.createElement('p');
+        summary.className = 'event-summary';
+        summary.textContent = event.summary;
+        item.append(meta, route, summary);
+
+        if (event.details && Object.keys(event.details).length > 0) {
+          const details = document.createElement('details');
+          details.className = 'event-details';
+          const toggle = document.createElement('summary');
+          toggle.textContent = 'Details';
+          const pre = document.createElement('pre');
+          pre.textContent = JSON.stringify(event.details, null, 2);
+          details.append(toggle, pre);
+          item.append(details);
+        }
+        workflowEvents.append(item);
+      }
+    }
+
+    async function refreshHistory() {
+      const runs = await request('/api/investigations/history?limit=20');
+      historyList.replaceChildren();
+      historyPanel.hidden = runs.length === 0;
+      for (const run of runs) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'history-run';
+        button.dataset.runId = run.runId;
+        button.textContent = `${new Date(run.startedAt).toLocaleString()} · ${run.status}`;
+        const info = document.createElement('span');
+        info.textContent = `${run.lineCount} expense line${run.lineCount === 1 ? '' : 's'} · ${run.eventCount} events`;
+        button.append(info);
+        historyList.append(button);
+      }
+    }
+
+    function amount(value, currency) {
+      return new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(value);
+    }
+
+    function renderDecision(result, target = decision) {
+      target.replaceChildren();
+      target.hidden = false;
+      const currency = document.querySelector('#claim-currency').value.toUpperCase();
+      const totals = document.createElement('div');
+      totals.className = 'totals';
+      for (const [label, value] of [['Claimed', result.totalClaimed], ['Eligible', result.totalEligible], ['Pending', result.totalPending], ['Rejected', result.totalRejected]]) {
+        const tile = document.createElement('div');
+        tile.className = 'total';
+        const caption = document.createElement('span');
+        caption.textContent = label;
+        const number = document.createElement('strong');
+        number.textContent = amount(value, currency);
+        tile.append(caption, number);
+        totals.append(tile);
+      }
+      target.append(totals);
+      for (const line of result.lines) {
+        const item = document.createElement('div');
+        item.className = 'decision-line';
+        const heading = document.createElement('strong');
+        heading.textContent = `${line.expenseId} · ${line.expenseType} · ${line.expenseDate}`;
+        const breakdown = document.createElement('p');
+        breakdown.textContent = `Claimed ${amount(line.claimedAmount, line.currency)} — eligible ${amount(line.eligibleAmount, line.currency)}, pending ${amount(line.pendingAmount, line.currency)}, rejected ${amount(line.rejectedAmount, line.currency)}.`;
+        const reason = document.createElement('p');
+        reason.textContent = line.reason;
+        const followUp = document.createElement('p');
+        followUp.textContent = `Finance follow-up: ${line.followUp}`;
+        item.append(heading, breakdown, reason, followUp);
+        if (line.clauseId) {
+          const policy = document.createElement('p');
+          policy.textContent = `Policy ${line.policyId} v${line.policyVersion} · ${line.clauseId}: ${line.clauseText}`;
+          const evidence = document.createElement('p');
+          evidence.textContent = `Evidence: ${(line.evidenceReferences || []).map(reference => `${reference.type} ${reference.status || reference.reference || ''}`).join(' · ')}`;
+          item.append(policy, evidence);
+        }
+        target.append(item);
+      }
+    }
+
+    function setStatus(value) {
+      const chatgptSelected = provider.value === 'chatgpt-plan';
+      connected = chatgptSelected && value.status === 'connected' && value.sharing === true;
+      const hasAccount = chatgptSelected && (connected || value.hasAccount === true);
+      connectionStatus.classList.toggle('connected', connected);
+      statusLabel.textContent = chatgptSelected
+        ? connected ? `Connected${value.account ? ` as ${value.account}` : ''}` : value.status === 'connecting' ? 'Connecting…' : value.status === 'reauth_required' ? 'Sign-in required' : 'Not connected'
+        : 'Local provider selected';
+      connect.hidden = !chatgptSelected || connected;
+      connect.textContent = value.status === 'reauth_required' ? 'Reconnect with ChatGPT' : 'Continue with ChatGPT';
+      signOut.hidden = !hasAccount;
+    }
+
+    async function refreshModels() {
+      model.disabled = true;
+      model.replaceChildren(new Option('Loading available models…', ''));
+      if (provider.value === 'chatgpt-plan') {
+        const session = await request('/api/model/chatgpt/session');
+        setStatus(session);
+        if (!connected) {
+          model.replaceChildren(new Option('Sign in to load available models', ''));
+          return;
+        }
+      } else {
+        setStatus({ status: 'connected', sharing: true });
+      }
+      let models;
+      try {
+        models = await request(`/api/model/models?provider=${encodeURIComponent(provider.value)}`);
+      } catch (error) {
+        if (provider.value === 'chatgpt-plan') {
+          try { setStatus(await request('/api/model/chatgpt/session')); } catch { /* Preserve the original model error. */ }
+        }
+        throw error;
+      }
+      model.replaceChildren(...models.map(item => new Option(item.name, item.id)));
+      model.disabled = models.length === 0;
+      if (models.length === 0) model.replaceChildren(new Option('No models available', ''));
+    }
+
+    connect.addEventListener('click', async () => {
+      connect.disabled = true;
+      setStatus({ status: 'connecting' });
+      showNotice('A browser window is opening. Sign in to ChatGPT and approve plan usage to connect this app.');
+      try {
+        const session = await request('/api/model/chatgpt/sign-in', { method: 'POST' });
+        setStatus(session);
+        showNotice('ChatGPT is connected. Choose one of the models available to your account.');
+        await refreshModels();
+      } catch (error) {
+        setStatus({ status: 'disconnected', sharing: false });
+        showNotice(error.message, true);
+      } finally {
+        connect.disabled = false;
+      }
+    });
+
+    signOut.addEventListener('click', async () => {
+      signOut.disabled = true;
+      try {
+        const session = await request('/api/model/chatgpt/sign-out', { method: 'POST' });
+        setStatus(session);
+        await refreshModels();
+        showNotice('Signed out. Local ChatGPT credentials have been removed.');
+      } catch (error) {
+        showNotice(error.message, true);
+      } finally {
+        signOut.disabled = false;
+      }
+    });
+
+    provider.addEventListener('change', async () => {
+      showNotice('');
+      try { await refreshModels(); }
+      catch (error) { showNotice(error.message, true); }
+    });
+
+    lineContainer.addEventListener('click', event => {
+      const remove = event.target.closest('[data-remove-line]');
+      if (remove && lineContainer.querySelectorAll('[data-expense-line]').length > 1) remove.closest('[data-expense-line]').remove();
+    });
+
+    document.querySelector('#add-line').addEventListener('click', addExpenseLine);
+    const examplePicker = document.querySelector('#example-picker');
+    examplePicker.addEventListener('change', () => loadExample(examplePicker.value));
+    historyList.addEventListener('click', async event => {
+      const button = event.target.closest('[data-run-id]');
+      if (!button) return;
+      try {
+        const run = await request(`/api/investigations/${encodeURIComponent(button.dataset.runId)}`);
+        renderTimeline(run.events, run.run);
+        workflowPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (error) {
+        showInvestigationNotice(error.message, true);
+      }
+    });
+
+    document.querySelector('#investigation-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = document.querySelector('#investigate');
+      if (!model.value || model.disabled) {
+        showInvestigationNotice('Connect a model provider and select an available model before calculating the decision.', true);
+        return;
+      }
+      button.disabled = true;
+      showInvestigationNotice('The agent is selecting tools, retrieving policy, and gathering evidence…');
+      const currency = document.querySelector('#claim-currency').value.trim().toUpperCase();
+      const lines = [...lineContainer.querySelectorAll('[data-expense-line]')].map(line => ({
+        expenseId: line.querySelector('[data-id]').value.trim(),
+        expenseType: line.querySelector('[data-type]').value,
+        expenseDate: line.querySelector('[data-date]').value,
+        claimedAmount: Number(line.querySelector('[data-amount]').value),
+        currency,
+        policyCap: line.querySelector('[data-cap-mode]').value === 'cap' ? Number(line.querySelector('[data-cap]').value) : null,
+        reimbursable: line.querySelector('[data-reimbursable]').value === 'true',
+        receiptRequired: line.querySelector('[data-receipt-required]').checked,
+        receiptStatus: line.querySelector('[data-receipt-status]').value || null,
+        approvalRequired: line.querySelector('[data-approval-required]').checked,
+        approvalStatus: line.querySelector('[data-approval-status]').value || null,
+        previouslyReimbursed: line.querySelector('[data-duplicate]').checked,
+      }));
+      const employeeNote = document.querySelector('#employee-note').value.trim();
+      const claimInput = {
+        businessPurpose: document.querySelector('#business-purpose').value.trim(),
+        employeeNote,
+        lines,
+      };
+      const payload = {
+        claimId: document.querySelector('#claim-id').value.trim(),
+        employeeNote: employeeNote || 'Investigate the submitted expense lines against policy and available evidence.',
+        provider: provider.value,
+        model: model.value,
+        claimInput,
+      };
+      try {
+        const result = await request('/api/agent/investigations', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        renderDecision(result);
+        const modelTurns = result.events.filter(item => item.type === 'MODEL_REQUEST_SENT').length;
+        const toolCalls = result.events.filter(item => ['TOOL_INVOKED', 'RAG_QUERY_INVOKED'].includes(item.type)).length;
+        renderTimeline(result.events, { runId: result.runId, status: 'COMPLETED', summary: `Full investigation completed with ${modelTurns} model turn(s) and ${toolCalls} tool/RAG call(s).` });
+        showInvestigationNotice('Full investigation completed. Eligible, pending, and rejected amounts reconcile to the claim total.');
+        await refreshHistory();
+      } catch (error) {
+        showInvestigationNotice(error.message, true);
+        if (error.body?.events?.length) {
+          renderTimeline(error.body.events, { runId: error.body.runId, status: 'FAILED', summary: error.message });
+        }
+        await refreshHistory().catch(() => {});
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    loadExample(examplePicker.value);
+    request('/api/model/providers').then(configuration => {
+      if (configuration.available?.includes(configuration.active)) provider.value = configuration.active;
+      return refreshModels();
+    }).catch(error => showNotice(error.message, true));
+    refreshHistory().catch(() => {});
+  </script>
+</body>
+</html>

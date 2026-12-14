@@ -1,0 +1,16 @@
+{
+  "name": "expense-chatgpt-bridge",
+  "private": true,
+  "type": "module",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "electron ."
+  },
+  "dependencies": {
+    "electron": "^40.0.0",
+    "jose": "^6.1.0"
+  },
+  "allowScripts": {
+    "electron@40.10.6": true
+  }
+}

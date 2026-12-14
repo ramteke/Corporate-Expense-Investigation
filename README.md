@@ -1,176 +1,327 @@
 # Corporate Expense Investigation
 
-## Problem
+A local learning exercise for agent, model, RAG, and tool workflows, built around a concrete Finance task: investigating an employee's expense claim before recommending reimbursement. The POC starts with an editable claim, retrieves date-effective reimbursement policy clauses, obtains evidence statuses through demo tools, and uses deterministic Python rules to calculate eligible, pending, and rejected amounts. An ordered event history shows the actual component handoffs behind that recommendation.
 
-Finance needs to determine, for every expense line, how much is **eligible for reimbursement**, how much is **pending evidence or approval**, and how much should be **rejected**. Each decision must be traceable to the policy version that applied on the expense date and to the evidence on file.
+## The problem Finance is solving
 
-Given an employee's expense report, the system investigates the claim, applicable policy, receipts, approvals, and prior reimbursement records. It returns a recommendation with the eligible, pending, and rejected amounts, the reason for each outcome, policy clause and evidence references, and the next action Finance should take.
+An expense report tells Finance what an employee wants to claim. It does not, by itself, establish what the company should reimburse. The claimed amount must be considered alongside the expense category, the date it was incurred, the policy that applied on that date, the receipt evidence, any required exception approval, and whether the same expense was already reimbursed.
 
-## Example decisions
+The outcome is not always a simple yes or no. A single expense can contain both an amount that qualifies now and an amount that cannot yet be decided. Finance needs to distinguish:
 
-| Claim | Expected decision |
-|---|---|
-| **Hotel spanning a policy change:** ₹7,000 for the night of 30 September and ₹8,500 for 1 October. The nightly cap changes from ₹6,000 to ₹7,500 on 1 October; required written director approval is missing. | **₹13,500 eligible, ₹2,000 pending.** Apply the cap separately to each night's charge. If the required approval is verified and covers the excess, move the ₹2,000 from pending to eligible. |
-| **Meals:** ₹1,900 against a ₹1,500 daily cap. | **₹1,500 eligible, ₹400 rejected.** |
-| **Taxi:** ₹1,200 with a missing receipt. | **₹1,200 pending.** Request the receipt. |
-| **Airfare:** ₹12,000 already reimbursed. | **₹12,000 rejected.** Cite the earlier reimbursement record confirming the duplicate. |
-
-## What we're building
-
-The investigation agent gathers facts and evidence, chooses the next lookup based on what it learns, and explains the recommendation. **A policy rules engine applies the deterministic rules and calculates the amounts.** The model does not decide reimbursement amounts: it interprets the employee's note, coordinates evidence gathering, and explains the result returned by the rules engine.
-
-For each line, the rules engine needs enough verified facts to answer three questions:
-
-1. Does this expense qualify under the applicable policy?
-2. How much does the policy cover?
-3. Is evidence or approval still missing?
-
-## Decision variables and evidence
-
-| Group | Facts needed | Purpose |
+| Decision bucket | Meaning in this POC | Example |
 |---|---|---|
-| Claim and expense line | `claim_id`, `expense_id`, `employee_id`, `expense_type`, `claimed_amount`, `currency`, `expense_date` | Identify the expense, select applicable rules, and establish the amount to split. |
-| Employee and trip | `employee_grade`, `destination`, `trip_id`, `trip_approval_status`, `business_purpose` | Determine applicable entitlements and travel restrictions. |
-| Expense breakdown | Hotel date and charge **per night**, meal date and amount **per day**, and itemized charges where needed | Apply caps to the correct unit. Split stays across policy changes by night. |
-| Applicable policy | `policy_id`, `version`, `clause_id`, `effective_from`, `effective_to`, scope and precedence | Select the policy in force on the expense date and resolve overlapping policies. |
-| Rule terms | Reimbursable status, cap amount/currency/unit, required evidence, exception conditions, required approval authority | Calculate standard entitlement and determine whether an exception can apply. |
-| Receipt evidence | `receipt_id`, status, merchant, date, amount, currency | Check documentation and match the receipt to the claim. |
-| Approval and exception evidence | Exception request and reason, supporting evidence (such as a booking cancellation), `approval_status`, written approval reference, approver role, amount covered | Determine whether excess can be approved or remains pending. |
-| Prior reimbursement | Prior claim/payment reference, matching invoice or transaction, `duplicate_status` | Detect and prevent duplicate payment. |
-| Corporate card | Payment method, transaction ID, payer, transaction amount/currency, match status | Reconcile the claim to a card transaction when applicable. |
-| Currency conversion | Source and reimbursement currencies, exchange rate, rate date and source | Compare claims with caps stated in another currency. |
-| Shared limits | Amount already counted against the same daily or trip cap and contributing lines | Apply a shared cap, such as one meal limit across multiple receipts on the same day. |
+| **Eligible** | The supplied policy and evidence facts support reimbursement now. | The portion of a documented hotel expense within the applicable nightly cap. |
+| **Pending** | Required evidence is missing or its source is unavailable; the amount remains unresolved. | A taxi fare without a receipt, or hotel cap excess awaiting written approval. |
+| **Rejected** | The supplied facts establish that the amount should not be reimbursed. | A confirmed duplicate payment, a non-reimbursable expense, or excess with a denied exception. |
 
-Keep evidence states explicit—for example, `VERIFIED`, `MISSING`, `DENIED`, and `SOURCE_UNAVAILABLE`. An unavailable approval-service lookup leaves approval unresolved; it must not be treated as a denial or as proof of approval.
+**Pending is not rejected.** Missing evidence does not establish that an expense is invalid. Likewise, an unavailable evidence source is neither proof of approval nor proof of denial. These distinctions determine both the amount split and Finance's next action.
 
-For the hotel example, the minimum decision inputs are each night's date and charge, the nightly cap applicable on each date, and the director approval status and scope. These yield ₹13,500 eligible and ₹2,000 pending while approval is missing.
+The investigation must also be explainable: which expense was assessed, which policy applied, what evidence state was used, why the amount falls into each bucket, and what remains to be resolved. The monetary split must reconcile to the claimed amount rather than leave an unexplained remainder.
 
-## What the rules engine returns
+## What a reviewer does manually—and what this POC automates
 
-For each expense line, return:
+The stages below describe the manual investigation being represented in this exercise. Each stage has a corresponding implemented step. Claim and evidence tools operate on submitted facts or synthetic fixtures; they are not connected to company systems and do not independently authenticate documents.
 
-- Eligible, pending, and rejected amounts, which must add up to the claimed amount.
-- Decision reason, policy ID/version and clause.
-- Supporting evidence references and any unresolved evidence state.
-- Follow-up needed from Finance, such as requesting a receipt or verifying written approval.
+### 1. Open the claim and establish the expense facts
 
-## Agentic AI components
+A reviewer begins by reading the expense report and the employee's explanation. They establish the category, amount, currency, and expense date for each line. Business purpose and the employee note provide context, but a statement such as “approval is pending” is not itself a verified approval record.
 
-This exercise builds on a model-assisted agent that calls tools and adds policy retrieval plus evidence-driven tool selection. The agent starts with a claim ID and the employee's note. Records live behind tools; the agent reads each result and chooses the next lookup. For example, a policy clause requiring written director approval prompts a lookup for the approval and its scope.
+The reviewer also needs the correct unit of expense. A hotel stay crossing a policy change cannot be treated as one undated total: each night needs its own date and charge. Similarly, this exercise expects a daily meal total where a daily cap applies, rather than assuming every receipt receives a fresh daily allowance.
 
-| Component | Role |
+**In the POC:** the user selects a prefilled example and can edit the visible fields before submission. The server validates the request and the agent calls `load_claim` to obtain the submitted lines as a tool observation. The examples already provide separate hotel nights and daily meal totals. The POC does not automatically break down a stay or combine multiple meal receipts into a shared daily total.
+
+### 2. Find the reimbursement policy that applied on the expense date
+
+A reviewer looks for the policy covering the expense category and checks its effective dates. The relevant date is when the expense was incurred, not simply when Finance reviews the report. Using the newest policy for every line can produce an incorrect decision for older expenses or a stay spanning a policy change.
+
+For example, a hotel expense on 30 September may have a ₹6,000 nightly cap, while the following night's expense has a ₹7,500 cap. Both nights belong to the same claim, but their applicable policy versions differ.
+
+**In the POC:** the model can select `policy_search`. Python retrieves policy clauses using SQLite FTS5 text search with expense-category and effective-date filters. The returned policy includes clause text, policy ID, version, effective dates, cap terms, and evidence requirements. “Hotel” selects reimbursement clauses for the Hotel expense category; it does not search for hotel properties or booking availability.
+
+The form also exposes policy facts for experimentation. Currently, entered cap and eligibility/evidence-requirement fields override corresponding retrieved fields before decision-making; the original retrieved clause text is not rewritten. Keep those values consistent with the policy when reproducing the example decisions. This is a learning feature, not a mechanism for authorizing a policy change.
+
+### 3. Read the policy requirements and decide what to check next
+
+Once a reviewer has the policy, they identify the facts needed to apply it. Does the category qualify? Is a receipt required? Is there a cap? If the amount exceeds it, is an exception possible, and does the policy require written approval? These requirements guide the next lookup rather than every expense following an identical evidence checklist.
+
+For instance, a hotel clause requiring director approval for cap excess creates a reason to check approval. A taxi clause requiring a receipt creates a reason to check the receipt state. Finance should not treat the employee's explanation as a substitute for those checks.
+
+**In the POC:** retrieved clauses and earlier tool results are included in the next model prompt. The model generates one next action, such as `receipt_lookup` or `approval_lookup`. The Python runtime validates that choice against an allowlist and executes the tool. It also computes a list of required lookups still outstanding and rejects premature finish attempts. The agent is therefore guided by explicit completion checks as well as model-selected actions.
+
+### 4. Check receipt evidence
+
+A reviewer checks whether the required receipt evidence has been verified, is missing, has been denied, or cannot currently be obtained from its source. These states have different consequences. When a receipt is required but missing, Finance cannot treat the expense as fully supported merely because its amount is below the policy cap.
+
+**In the POC:** `receipt_lookup` returns the supplied or demo receipt status. The rules leave the full amount pending when the required receipt is missing or its source is unavailable, and reject it when required receipt evidence is denied. This step consumes an evidence status; it does not read receipt images, extract invoice data, or perform an authenticity check.
+
+### 5. Check whether the expense was already reimbursed
+
+A reviewer checks prior reimbursement information before recommending another payment. An otherwise eligible category with a verified receipt can still be a duplicate. Once a prior reimbursement is confirmed, paying the same expense again is not justified by its policy entitlement.
+
+**In the POC:** `prior_payment_lookup` returns a match/no-match result from the submitted duplicate flag or a synthetic prior-payment fixture. The rules reject a confirmed duplicate in full, and the decision includes the available prior-payment reference. The POC represents the result of this check; it does not match invoices against a live payment ledger.
+
+### 6. Check approval for an exception above the cap
+
+When a documented expense exceeds a cap and the applicable policy permits an approved exception, the reviewer checks the required approval evidence. A missing approval is different from a denied request. The standard entitlement can remain eligible even when the excess is unresolved.
+
+For the ₹7,000 hotel night under a ₹6,000 cap, missing written approval leaves ₹6,000 eligible and ₹1,000 pending, assuming the other evidence checks pass. If the required exception approval is verified, the excess can become eligible. If it is denied, the excess is rejected. If no exception applies under the supplied policy terms, the excess is rejected without waiting for approval.
+
+**In the POC:** `approval_lookup` returns the submitted or fixture approval status. Policy retrieval identifies the required authority, and the rules apply the status to the cap excess. The simplified decision assumes verified approval covers the excess; it does not independently validate an approver's identity, signature, or a partial approved amount. It also does not request approval from a person.
+
+### 7. Calculate the line-level reimbursement split
+
+The reviewer combines the policy and evidence findings to determine the amounts. The order matters: a confirmed duplicate is rejected; a non-reimbursable category is rejected; required receipt evidence must be resolved; then the cap and any exception approval determine the covered amount and excess.
+
+**In the POC:** deterministic Python rules own this calculation. The model chooses investigation actions, but it cannot set reimbursement amounts. For the sample scenarios, the rules produce:
+
+| Expense facts | Eligible | Pending | Rejected |
+|---|---|---|---|
+| ₹7,000 hotel night on 30 September; ₹6,000 cap; receipt verified; no duplicate; written approval missing | ₹6,000 | ₹1,000 | ₹0 |
+| ₹8,500 hotel night on 1 October; ₹7,500 cap; receipt verified; no duplicate; written approval missing | ₹7,500 | ₹1,000 | ₹0 |
+| ₹1,900 daily meal total; ₹1,500 cap; receipt verified; no duplicate; no excess exception | ₹1,500 | ₹0 | ₹400 |
+| ₹1,200 taxi fare; receipt required but missing; no duplicate | ₹0 | ₹1,200 | ₹0 |
+| ₹12,000 airfare with a confirmed prior reimbursement | ₹0 | ₹0 | ₹12,000 |
+
+The two hotel nights therefore total **₹13,500 eligible and ₹2,000 pending**. Each night was assessed using its own date-effective cap, not one cap applied to the entire stay.
+
+### 8. Reconcile the claim and prepare the recommendation
+
+A reviewer checks that no amount has disappeared or been counted twice. For every line, and for the claim as a whole:
+
+```text
+Eligible + Pending + Rejected = Claimed amount
+```
+
+They then record the reason, governing clause, evidence used, and follow-up. For a missing taxi receipt, the next action is to obtain and verify the receipt. For missing hotel exception approval, the next action is to verify written approval. The pending amount stays unresolved until the evidence state changes.
+
+**In the POC:** the rules check line reconciliation and the agent checks aggregate totals. The browser displays the amount split, rule-generated reason and follow-up, policy version/clause, and evidence references. The model may generate an evidence-gathering summary, but the app does not ask it to write the final monetary decision. Follow-up is displayed as a recommendation; the app does not contact the employee or approver. The user can update evidence fields and submit a new investigation run.
+
+### 9. Keep an investigation trail that can be revisited
+
+A reviewer needs to reconstruct how the recommendation was reached: what was checked, which policy was retrieved, which evidence result returned, and where the process failed or required another attempt. The final totals alone do not explain those steps.
+
+**In the POC:** actual request, agent/model, tool, RAG, rules, validation, retry, and outcome events are recorded in order with timestamps and component handoffs. Expandable details show sanitized sent/received information. SQLite persists the event history so prior timelines can be reopened after refresh. History intentionally omits notes, identifiers, and raw claimed amounts; it is not a complete stored copy of the claim or all provider payloads.
+
+### What this exercise automates
+
+The automated path is **submitted claim → policy retrieval → agent-selected evidence lookups → rules-based amount split → reconciliation → recommendation and trace**. The evidence sources are local fixtures or user-entered statuses, and the result is a recommendation for Finance, not a payment instruction. The walkthrough above describes those implemented stages only; it does not imply document verification, real company-system connectivity, or payment execution.
+
+## What happens in an agent run
+
+1. The browser sends a selected demo claim, employee note, provider, and model to the local Python server.
+2. The agent asks the selected model for its next action, validates the response against an allowlist, and calls only the chosen local tool.
+3. Claim, receipt, approval, and prior-payment tools return synthetic fixture data. Policy search uses SQLite FTS5, filtered by expense type and the expense date.
+4. The agent repeats model/tool turns until required lookups are complete. It cannot decide reimbursement amounts.
+5. The Python rules calculate the split. The server checks that the amounts reconcile and returns the result with a persisted event timeline.
+
+The visible input form is prefilled from one of five examples and remains editable. Submitting it starts the full agent workflow; the agent loads those submitted facts through the claim tool, checks evidence through tools, retrieves the matching policy with RAG, and then invokes the deterministic Python rules.
+
+## How RAG Works
+
+**RAG means Retrieval-Augmented Generation.** It is a pattern used by the agent, not a separate agent. This POC implements retrieval with custom Python code and SQLite FTS5 keyword search; it does not use embeddings or a vector database. A database query alone is only the retrieval part. RAG also includes adding the retrieved information to a model request and generating a response using that context.
+
+Follow one hotel expense through the workflow. The model actions below illustrate a possible run; their order can vary.
+
+### Starting point: the submitted expense
+
+Select the hotel policy-change example and consider its first line:
+
+| Field | Value |
 |---|---|
-| Investigation agent and model | Interpret the note, choose the next evidence lookup, and explain the final recommendation. |
-| Tool-calling runtime | Execute approved tools, return results to the model, and enforce run limits. |
-| Evidence tools | Fetch claims, receipts, booking history, approvals, and prior reimbursements. |
-| Policy retrieval (RAG| Filter policy versions by date and scope, then retrieve relevant clauses with citations. |
-| Decision API and rules engine | Apply rules to verified facts and return reproducible amounts and rule references. |
-| Evidence trace | Record tool calls and the sources supporting each finding. |
+| Expense ID | `HOTEL-SEP30` |
+| Expense category | `Hotel` |
+| Expense date | `2026-09-30` |
+| Claimed amount | ₹7,000 |
+| Receipt status | Verified |
+| Written approval status | Missing |
 
-## Technology stack
+**Hotel is an expense category, not the name of a hotel to book.** The claim-loading tool returns the submitted expense facts to the agent. The policy database contains reimbursement clauses, not hotel properties or booking availability.
 
-| Technology | Role |
-|---|---|
-| Java + Spring Boot | Application API, investigation orchestration, and expense, evidence, and decision services. |
-| Local Node.js model-access bridge | Runs OpenAI's Sign in with ChatGPT DevKit locally for browser sign-in, protected credentials, token refresh, account model discovery, and ChatGPT-plan requests. |
-| Ollama | Local model provider, accessed through its HTTP API. |
-| Jakarta Bean Validation | Validate structured request and response data, including dates, amounts, and evidence statuses. |
-| SQLite + FTS5 | Store and search policy clauses locally, with date and scope filtering. |
-| Drools | Keep reimbursement rules outside the model; apply them to verified facts and produce reproducible decisions. |
+### R — Retrieve the applicable reimbursement policy
 
-## Model access
+The model can request the policy-search tool:
 
-The agent uses a provider-neutral model interface so its investigation workflow does not depend on one model host. The initial providers are:
+```json
+{
+  "action": "call_tool",
+  "tool": "policy_search",
+  "arguments": {
+    "lineRef": "HOTEL-SEP30",
+    "question": "hotel cap and required evidence"
+  }
+}
+```
 
-| Provider | Authentication | Model selection |
+The agent resolves the line reference to its category and expense date, then calls the retrieval component with:
+
+```text
+category     = Hotel
+expense_date = 2026-09-30
+question     = hotel cap and required evidence
+```
+
+The retrieval code searches policy text and filters results to the Hotel category and policies effective on 30 September. It ranks text matches with SQLite FTS5 BM25 and returns up to five clauses. If text search finds no match, it falls back to category/date filtering.
+
+The matching seeded policy contains:
+
+```text
+Policy clause: TRAVEL-HOTEL-2026-09
+Policy version: 2026.09
+Nightly cap: ₹6,000
+Receipt required: Yes
+Approval for excess: Written director approval
+```
+
+Cap and approval requirements appear because they are contents of the retrieved policy record. The ₹7,500 policy starting on 1 October is excluded because it was not effective on this expense date. This answers “Which reimbursement policy applies?”—not “Which hotels can I book?”
+
+Code: [PolicyRAG.retrieve](./expense_investigation/rag.py) executes the search; [ExpenseInvestigator](./expense_investigation/agent.py) calls it when the model selects `policy_search`. The sample policy records are defined in [storage.py](./expense_investigation/storage.py).
+
+### A — Augment the next model request with that policy
+
+The retrieved policy initially exists as Python data; the model has not seen that tool result yet. The agent appends it to `state.observations`, then includes those observations in its next model request.
+
+Here is a shortened, readable representation of the augmented request, not the exact serialized payload:
+
+```text
+Employee note:
+  Written director approval is pending.
+
+Previous tool results:
+  load_claim:
+    Expense ID: HOTEL-SEP30
+    Category: Hotel
+    Expense date: 2026-09-30
+    Claimed amount: ₹7,000
+
+  policy_search:
+    Applicable clause: TRAVEL-HOTEL-2026-09
+    Cap: ₹6,000 per night
+    Receipt required: Yes
+    Excess requires written director approval
+
+Required lookups remaining:
+  Receipt lookup
+  Approval lookup
+  Prior-payment lookup
+
+Available tools:
+  load_claim, policy_search, receipt_lookup,
+  approval_lookup, prior_payment_lookup
+
+Instruction:
+  Choose one next action. Do not calculate reimbursement amounts.
+```
+
+**Augmentation means the expense information is now accompanied by the retrieved policy in the prompt.** There is no model training or model-weight update. Python adds relevant information to this particular model request.
+
+Code: in [agent.py](./expense_investigation/agent.py), `_record_tool_result` appends the result to observations, and `investigate` serializes those observations into the next prompt.
+
+### G — Generate a response using the augmented request
+
+With the expense and applicable policy in context, the model can generate:
+
+```json
+{
+  "action": "call_tool",
+  "tool": "approval_lookup",
+  "arguments": {
+    "lineRef": "HOTEL-SEP30"
+  }
+}
+```
+
+**This JSON action is the generated output.** It requests evidence relevant to the retrieved policy. The runtime also supplies a required-lookups list, so the model is explicitly guided rather than independently discovering every requirement. The runtime validates the action and executes the tool; the model itself does not execute Python or query SQLite.
+
+Code: `investigate` in [agent.py](./expense_investigation/agent.py) calls `self.models.respond(...)`, parses the generated action, and dispatches it through the tool allowlist.
+
+### Continue from the generated action to the decision
+
+The approval tool returns `MISSING`. That tool result is added to the next model request too. Receipt and prior-payment checks must also complete before the agent accepts a `finish` action.
+
+Assuming the receipt is verified and no prior reimbursement is found, the deterministic Python rules then calculate:
+
+| Eligible | Pending | Rejected |
 |---|---|---|
-| Ollama | Local Ollama server; no hosted account credential | Configure a model installed in Ollama. |
-| ChatGPT plan | **Sign in with ChatGPT** in the system browser and approve ChatGPT plan usage | Fetch the models available to the signed-in account and let the user choose one. |
+| ₹6,000 | ₹1,000 awaiting written approval | ₹0 |
 
-Provider and model are application settings, not hard-coded agent behavior. Keep provider-specific request and response handling behind the model interface. Do not require, read, or fall back to `OPENAI_API_KEY`; the ChatGPT plan provider uses the dedicated Sign in with ChatGPT OAuth flow, not API-key authentication.
+In this POC, **the model generates investigation actions and an evidence-gathering summary, not the reimbursement amounts or a final Finance narrative**. The Python rules calculate the monetary split.
 
-For ChatGPT plan access, use OpenAI's [Sign in with ChatGPT DevKit](https://github.com/openai/sign-in-with-chatgpt-devkit) in a local Node.js process. Its local SDK owns browser sign-in, per-account profiles, protected local credential storage, token refresh, available-model discovery, and Responses requests. Keep credentials out of the Spring Boot service's logs and user interface. Show a clear connected account, selected model, and sign-out action in settings. Sign-out must remove the selected local credential profile; users can also revoke the app's access from ChatGPT settings.
+**Current POC behavior:** editable form policy fields override corresponding retrieved policy fields before they reach the model and rules. This example assumes the form cap remains ₹6,000, matching the retrieved policy. The policy text itself is not rewritten by those overrides.
 
-Example configuration:
+In one sentence: **retrieve the hotel reimbursement policy → add it to the expense context sent to the model → let the model generate its next investigation action.**
 
-```toml
-[model]
-provider = "ollama" # or "chatgpt-plan"
-model = "qwen3"
+## Components
 
-[providers.ollama]
-base_url = "http://localhost:11434"
+| Component | What it does |
+|---|---|
+| Browser UI | Selects a sample, provider, and account-available model; shows decisions and persisted workflow events. |
+| Python HTTP server (`http.server`) | Serves the UI and JSON endpoints. No web framework is required. |
+| Investigation agent | Builds model context, validates one action at a time, enforces the tool allowlist, and retries incomplete/invalid turns. |
+| Model access abstraction | Routes model requests to the configured ChatGPT-plan or Ollama provider. No OpenAI API key is used. |
+| Demo tools | Load sample claims and synthetic receipt, approval, and payment evidence. No company systems are connected. |
+| Policy RAG | SQLite FTS5 text retrieval with category and effective-date filters. |
+| Python reimbursement rules | Deterministically calculate amounts from retrieved policy/evidence facts; model output never controls money. |
+| SQLite workflow store | Persists policy fixtures and sanitized run/event history in `data/investigation-history.db`. |
+| Electron ChatGPT bridge | Handles supported browser sign-in, encrypted local credentials, refresh, model discovery, and ChatGPT-plan model requests. |
+
+## Technology
+
+- Python 3.11+ standard library for the HTTP server, SQLite, model-provider HTTP calls, and decision rules.
+- SQLite with FTS5 for local policy retrieval and event history.
+- Electron and Node.js for the separate ChatGPT sign-in bridge.
+- Optional Ollama installation for local model access.
+
+There is no Java, Spring Boot, Maven, or Java rules engine in this version.
+
+## Model access and data handling
+
+ChatGPT plan access is the default provider. The app uses the existing Electron bridge for browser sign-in and account-available models; GPT-6 Luna is preferred when the account exposes it, otherwise the first available model is selected. ChatGPT availability depends on account eligibility, consent, workspace policy, and usage limits. Sign out removes the local encrypted credentials; revoke authorization in ChatGPT settings as well if desired.
+
+The bridge keeps OAuth credentials in Electron OS-backed secure storage. The Python app receives only a temporary random local bridge token from the launcher; it does not read or store ChatGPT credentials. No `OPENAI_API_KEY` is required or used. Ollama can be selected instead and is configured through `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434`). Set `MODEL_PROVIDER=ollama` to make it the default.
+
+When an agent run uses a model, the employee note and relevant tool observations are sent to the selected provider. Workflow history stores only event metadata and sanitized details; it does not store prompts, notes, employee identifiers, or claimed amounts. Sample claim and evidence records are synthetic fixtures.
+
+## Requirements
+
+- Windows PowerShell
+- Python 3.11 or later
+- Node.js and npm (only needed for ChatGPT sign-in; install once with `cd chatgpt-bridge; npm install`)
+- For the Ollama provider: Ollama running locally with at least one model downloaded
+
+## Run the app
+
+From the project directory in PowerShell:
+
+```powershell
+.\start-local.ps1
 ```
 
-For `chatgpt-plan`, the model picker is populated from the active account rather than a static model list. Sign-in and model availability depend on account eligibility, user consent, and current plan limits. See OpenAI's [open-source sign-in guide](https://developers.openai.com/siwc/token-sharing-open-source) and [model and inference guide](https://developers.openai.com/siwc/models-and-inference).
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080). The ChatGPT bridge starts in the background and Python serves the app in the current terminal. Press **Ctrl+C** to stop both. No Java or Maven setup is needed.
 
-## Architecture
+If using ChatGPT plan access for the first time, select **Continue with ChatGPT**, finish sign-in in the opened browser window, and choose an available model. Then choose one of the five examples, edit any form values, and click **Calculate decision** to run the full agent workflow. The default provider is ChatGPT plan and the preferred default model is GPT-6 Luna.
 
-```mermaid
-flowchart TD
-    F["Finance reviewer"] --> API["API: Spring Boot application endpoint"]
-    API --> A["AGENT: investigation orchestrator"]
-    A <-->|"prompt and tool requests / response"| I["MODEL ACCESS: provider interface"]
-    I --> O["PROVIDER: Ollama"]
-    I --> C["PROVIDER: ChatGPT plan via local Node.js DevKit"]
-    O --> OM["Model served by Ollama"]
-    C --> CM["Account-available ChatGPT model"]
-    A <-->|"retrieve policy clauses"| RAG["RAG TOOL: policy retrieval"]
-    RAG --> DB[("SQLite + FTS5 policy store")]
-    A -->|"invoke evidence tools"| ET["TOOLS: receipts, approvals, bookings, prior payments"]
-    ET <--> S["Spring Boot evidence APIs"]
-    A -->|"invoke decision tool with verified facts"| DT["DECISION TOOL: API"]
-    DT --> RE["RULES ENGINE: calculate amounts"]
-    A --> T["Evidence trace and recommendation"]
+To run Python without the PowerShell launcher, set a random `CHATGPT_BRIDGE_TOKEN`, start the bridge yourself, and run `python -m expense_investigation`. The launcher handles these steps for normal use.
+
+## Demo claims
+
+1. Hotel across a policy change: ₹13,500 eligible, ₹2,000 pending.
+2. Meals above the daily cap: ₹1,500 eligible, ₹400 rejected.
+3. Taxi with missing receipt: ₹1,200 pending.
+4. Airfare already reimbursed: ₹12,000 rejected as duplicate.
+5. Hotel cap excess with denied approval: ₹6,000 eligible, ₹2,000 rejected.
+
+## Event timeline
+
+Each run stores an ordered timeline of actual request, validation, agent/model handoff, tool/RAG invocation and result, rule evaluation, reconciliation, and outcome events. Events identify the component, actor, recipient, status, and timestamp. Expand an event to inspect safe metadata. Failed provider requests and tool calls are distinguishable from completed steps. Recent runs load from SQLite after refresh.
+
+## Checks
+
+Run the built-in Python tests and syntax checks:
+
+```powershell
+python -m unittest discover -s tests -v
+python -m compileall -q expense_investigation tests
+node --check chatgpt-bridge/src/main.mjs
 ```
 
-## Request sequence
-
-This sequence shows how one submitted claim moves through investigation. The agent may perform several evidence lookups; it sends only normalized facts to the rules engine for the monetary decision.
-
-```mermaid
-sequenceDiagram
-    actor User as Finance user
-    participant API as Spring Boot API
-    participant Agent as Agent orchestrator
-    participant Model as Selected model
-    participant RAG as RAG policy tool
-    participant Evidence as Evidence tools
-    participant Decision as Decision tool API
-    participant Rules as Rules engine
-
-    User->>API: Submit claim ID and employee note
-    API->>Agent: Start investigation
-    Agent->>RAG: Retrieve policy versions by date and scope
-    RAG-->>Agent: Applicable clauses and citations
-    Agent->>Model: Request next action with available tools
-    Model-->>Agent: Tool selection and arguments
-    loop Until required evidence is gathered or unavailable
-        Agent->>Evidence: Call selected evidence tool
-        Evidence-->>Agent: Evidence result and explicit status
-        Agent->>Model: Provide findings and request next action
-        Model-->>Agent: Another tool selection or ready to decide
-    end
-    Agent->>Decision: Submit verified facts and policy references
-    Decision->>Rules: Evaluate each expense line
-    Rules-->>Decision: Eligible, pending, rejected amounts and rule references
-    Decision-->>Agent: Structured decision result
-    Agent->>Model: Explain the decision and remaining follow-up
-    Model-->>Agent: Finance-facing explanation
-    Agent->>API: Recommendation, evidence trace, and next actions
-    API-->>User: Return decision with amounts and citations
-```
-
-## Investigation workflow
-
-1. **Open the claim.** Receive the claim ID and employee note; fetch and validate the expense lines.
-2. **Find the applicable policy.** Retrieve clauses by expense date, employee/trip scope, and policy precedence.
-3. **Gather evidence.** Use the claim and policy requirements to choose lookups—for example, verify a cancellation and written approval for a hotel exception.
-4. **Apply the rules.** Send structured, verified facts and applicable policy references to the rules engine; receive eligible, pending, and rejected amounts per line.
-5. **Explain the recommendation.** Reconcile the amounts, cite policy clauses and evidence, and tell Finance what remains to be done.
-
-The exercise succeeds when the agent finds the right evidence, adapts its next lookup to what it learns, and clearly explains the decision returned by the rules engine. Evaluate both the tool trace and the final amounts.
-
-## License
-
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+The tests use scripted fake model responses; they do not require sign-in or make external model requests.

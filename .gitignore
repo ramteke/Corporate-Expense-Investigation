@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/
+chatgpt-bridge/node_modules/
+chatgpt-bridge/dist/
+*.log
+target/
+tests/tmp*/
+tests/workflow-test.db*
+.idea/
+.vscode/
