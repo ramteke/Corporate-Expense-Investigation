@@ -54,6 +54,9 @@
     .timeline-item[data-status="COMPLETED"]::before { background: #1f9d62; }
     .timeline-item[data-status="IN_PROGRESS"]::before { background: #d99921; }
     .timeline-item[data-status="FAILED"]::before { background: #c64337; }
+    .event-sequence { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e7edf4; color: #243142; font-weight: 750; }
+    .event-badge { display: inline-flex; padding: 3px 7px; border-radius: 999px; background: #edf2f7; color: #34445a; font-weight: 650; }
+    .event-badge.warning { background: #fff1d4; color: #7a4e08; }
     .event-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: #526071; font-size: 12px; }
     .event-type { color: #182230; font-weight: 700; }
     .component-route { margin: 5px 0 0; color: #526071; font-size: 12px; overflow-wrap: anywhere; }
@@ -80,7 +83,7 @@
       <div class="row">
         <div>
           <strong id="claim-title">Investigate an expense claim</strong>
-          <p style="margin:6px 0 0;font-size:13px">Enter the policy cap and evidence state applicable to each line. Treat each hotel night separately when policy dates or caps change.</p>
+          <p style="margin:6px 0 0;font-size:13px">Authoritative demo mode uses date-effective local policy and demo evidence. Simulation mode is explicitly non-authoritative and allows claim-supplied overrides.</p>
         </div>
         <button id="add-line" class="secondary" type="button">Add expense line</button>
       </div>
@@ -102,6 +105,10 @@
           <div class="field"><label for="claim-id">Claim ID</label><input id="claim-id" required maxlength="100" value="EXP-1001"></div>
           <div class="field"><label for="employee-id">Employee ID</label><input id="employee-id" maxlength="100" placeholder="Optional"></div>
           <div class="field"><label for="claim-currency">Currency</label><input id="claim-currency" required minlength="3" maxlength="3" pattern="[A-Za-z]{3}" value="INR"></div>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label for="decision-mode">Decision basis</label><select id="decision-mode"><option value="authoritative-demo">Authoritative demo policy and evidence</option><option value="simulation">Simulation overrides (not authoritative)</option></select></div>
+          <div class="field"><label for="execution-mode">Investigation execution</label><select id="execution-mode"><option value="model-assisted">Model-assisted tool selection</option><option value="deterministic">Deterministic lookups (no model call)</option></select></div>
         </div>
         <div class="field"><label for="business-purpose">Business purpose</label><input id="business-purpose" maxlength="500" placeholder="e.g. Client visit in Mumbai"></div>
         <div class="field"><label for="employee-note">Employee note</label><textarea id="employee-note" maxlength="4000" placeholder="Add the employee's explanation or context"></textarea></div>
@@ -125,6 +132,12 @@
     <section id="history-panel" class="card" aria-labelledby="history-title" hidden>
       <strong id="history-title">Recent workflow runs</strong>
       <div id="history-list" class="history-list"></div>
+    </section>
+
+    <section id="notifications-panel" class="card" aria-labelledby="notifications-title" hidden>
+      <strong id="notifications-title">Local demo notification outbox</strong>
+      <p class="fine-print">These records stay in SQLite; no email or external message is sent.</p>
+      <div id="notifications-list" class="history-list"></div>
     </section>
 
     <section class="card" aria-labelledby="model-title">
@@ -174,8 +187,14 @@
     const workflowEvents = document.querySelector('#workflow-events');
     const historyPanel = document.querySelector('#history-panel');
     const historyList = document.querySelector('#history-list');
+    const notificationsPanel = document.querySelector('#notifications-panel');
+    const notificationsList = document.querySelector('#notifications-list');
+    const decisionMode = document.querySelector('#decision-mode');
+    const executionMode = document.querySelector('#execution-mode');
     let connected = false;
     let lineNumber = 0;
+    let previousSubmission = '';
+    let previousIdempotencyKey = '';
 
     const examples = {
       'hotel-change': {
@@ -210,7 +229,7 @@
         claimId: 'DEMO-HOTEL-DENIED', employeeId: 'EMP-512', currency: 'INR',
         businessPurpose: 'Hotel stay requiring an exception', employeeNote: 'Director approval for the cap excess was denied.',
         summary: 'Expected: INR 6,000 eligible and INR 2,000 rejected.',
-        lines: [{ expenseId: 'HOTEL-8000', type: 'Hotel', date: '2026-10-05', amount: 8000, cap: 6000, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: true, approvalStatus: 'DENIED', previouslyReimbursed: false }],
+        lines: [{ expenseId: 'HOTEL-8000', type: 'Hotel', date: '2026-09-30', amount: 8000, cap: 6000, reimbursable: true, receiptRequired: true, receiptStatus: 'VERIFIED', approvalRequired: true, approvalStatus: 'DENIED', previouslyReimbursed: false }],
       },
     };
 
@@ -226,16 +245,16 @@
           <label><span>Type</span><select data-type><option>Hotel</option><option>Meals</option><option>Taxi</option><option>Airfare</option><option>Other</option></select></label>
           <label><span>Expense date</span><input data-date type="date" required></label>
           <label><span>Claimed amount</span><input data-amount type="number" min="0.01" step="0.01" required></label>
-          <label><span>Cap rule</span><select data-cap-mode><option value="none">No cap applies</option><option value="cap">Cap applies</option></select></label>
-          <label><span>Cap amount</span><input data-cap type="number" min="0" step="0.01" placeholder="Enter cap"></label>
-          <label><span>Reimbursable</span><select data-reimbursable><option value="true">Yes</option><option value="false">No</option></select></label>
+          <label><span>Simulation cap rule</span><select data-cap-mode data-policy-input><option value="none">No cap applies</option><option value="cap">Cap applies</option></select></label>
+          <label><span>Simulation cap amount</span><input data-cap data-policy-input type="number" min="0" step="0.01" placeholder="Enter cap"></label>
+          <label><span>Simulation reimbursable</span><select data-reimbursable data-policy-input><option value="true">Yes</option><option value="false">No</option></select></label>
         </div>
         <div class="checks">
-          <label><input data-receipt-required type="checkbox"> Receipt required</label>
-          <select data-receipt-status aria-label="Receipt status"><option value="">Not required</option><option value="VERIFIED">Receipt verified</option><option value="MISSING">Receipt missing</option><option value="SOURCE_UNAVAILABLE">Receipt source unavailable</option><option value="DENIED">Receipt denied</option></select>
-          <label><input data-approval-required type="checkbox"> Exception approval required</label>
-          <select data-approval-status aria-label="Approval status"><option value="">Not required</option><option value="VERIFIED">Approval verified</option><option value="MISSING">Approval missing</option><option value="SOURCE_UNAVAILABLE">Approval source unavailable</option><option value="DENIED">Approval denied</option></select>
-          <label><input data-duplicate type="checkbox"> Previously reimbursed</label>
+          <label><input data-receipt-required data-policy-input type="checkbox"> Simulation: receipt required</label>
+          <select data-receipt-status data-policy-input aria-label="Simulation receipt status"><option value="">Not required</option><option value="VERIFIED">Receipt verified</option><option value="MISSING">Receipt missing</option><option value="SOURCE_UNAVAILABLE">Receipt source unavailable</option><option value="DENIED">Receipt denied</option></select>
+          <label><input data-approval-required data-policy-input type="checkbox"> Simulation: approval required</label>
+          <select data-approval-status data-policy-input aria-label="Simulation approval status"><option value="">Not required</option><option value="VERIFIED">Approval verified</option><option value="MISSING">Approval missing</option><option value="SOURCE_UNAVAILABLE">Approval source unavailable</option><option value="DENIED">Approval denied</option></select>
+          <label><input data-duplicate data-policy-input type="checkbox"> Simulation: previously reimbursed</label>
         </div>`;
       line.querySelector('[data-id]').value = data.expenseId ?? `EXP-${number}`;
       line.querySelector('[data-type]').value = data.type ?? 'Hotel';
@@ -277,6 +296,15 @@
       });
       line.querySelector('[data-duplicate]').checked = data.previouslyReimbursed ?? false;
       lineContainer.append(line);
+      updateDecisionMode();
+    }
+
+    function updateDecisionMode() {
+      const simulation = decisionMode.value === 'simulation';
+      lineContainer.querySelectorAll('[data-policy-input]').forEach(input => { input.disabled = !simulation; });
+      const deterministic = executionMode.value === 'deterministic';
+      provider.disabled = deterministic;
+      model.disabled = deterministic || !connected || model.options.length === 0;
     }
 
     function loadExample(key) {
@@ -327,7 +355,7 @@
       workflowRunStatus.textContent = finalStatus;
       workflowRunStatus.className = `status ${finalStatus === 'COMPLETED' ? 'connected' : ''}`;
       workflowRunStatus.dataset.status = finalStatus;
-      workflowRunSummary.textContent = `${run.summary || 'Investigation run'}${run.runId ? ` · Run ${run.runId}` : ''}`;
+      workflowRunSummary.textContent = `${run.summary || 'Investigation run'}${run.executionMode ? ` · ${run.executionMode}` : ''}${run.decisionMode ? ` · ${run.decisionMode}` : ''}${run.runId ? ` · Run ${run.runId}` : ''}`;
 
       for (const event of events) {
         const item = document.createElement('li');
@@ -335,6 +363,9 @@
         item.dataset.status = event.status;
         const meta = document.createElement('div');
         meta.className = 'event-meta';
+        const sequence = document.createElement('span');
+        sequence.className = 'event-sequence';
+        sequence.textContent = String(event.sequence || workflowEvents.children.length + 1).padStart(2, '0');
         const time = document.createElement('time');
         time.dateTime = event.timestamp;
         time.textContent = new Date(event.timestamp).toLocaleString();
@@ -345,7 +376,25 @@
         type.textContent = event.type.replaceAll('_', ' ');
         const status = document.createElement('span');
         status.textContent = event.status;
-        meta.append(time, stage, type, status);
+        meta.append(sequence, time, stage, type, status);
+        if (Number.isFinite(event.details?.durationMs)) {
+          const duration = document.createElement('span');
+          duration.className = 'event-badge';
+          duration.textContent = `${event.details.durationMs} ms`;
+          meta.append(duration);
+        }
+        if (Number.isFinite(event.details?.attempts) && event.details.attempts > 1) {
+          const retry = document.createElement('span');
+          retry.className = 'event-badge warning';
+          retry.textContent = `${event.details.attempts} attempts`;
+          meta.append(retry);
+        }
+        if (event.details?.fallback && event.details.fallback !== 'none') {
+          const fallback = document.createElement('span');
+          fallback.className = 'event-badge warning';
+          fallback.textContent = `Fallback: ${event.details.fallback}`;
+          meta.append(fallback);
+        }
 
         const route = document.createElement('p');
         route.className = 'component-route';
@@ -387,6 +436,29 @@
         button.append(info);
         historyList.append(button);
       }
+    }
+
+    async function refreshNotifications() {
+      const notifications = await request('/api/notifications');
+      notificationsList.replaceChildren();
+      notificationsPanel.hidden = notifications.length === 0;
+      for (const notification of notifications) {
+        const item = document.createElement('div');
+        item.className = 'history-run';
+        item.textContent = `${notification.status} · ${notification.runId}`;
+        const details = document.createElement('span');
+        details.textContent = `Attempts: ${notification.attempts} · local demo delivery · ${new Date(notification.createdAt).toLocaleString()}`;
+        item.append(details);
+        notificationsList.append(item);
+      }
+    }
+
+    async function persistModelPreferences() {
+      await request('/api/model/preferences', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ provider: provider.value, model: model.value }),
+      });
     }
 
     function amount(value, currency) {
@@ -482,6 +554,7 @@
         setStatus(session);
         showNotice('ChatGPT is connected. Choose one of the models available to your account.');
         await refreshModels();
+        await persistModelPreferences();
       } catch (error) {
         setStatus({ status: 'disconnected', sharing: false });
         showNotice(error.message, true);
@@ -506,9 +579,12 @@
 
     provider.addEventListener('change', async () => {
       showNotice('');
-      try { await refreshModels(); }
+      try { await refreshModels(); await persistModelPreferences(); }
       catch (error) { showNotice(error.message, true); }
     });
+    model.addEventListener('change', () => { void persistModelPreferences().catch(error => showNotice(error.message, true)); });
+    decisionMode.addEventListener('change', updateDecisionMode);
+    executionMode.addEventListener('change', updateDecisionMode);
 
     lineContainer.addEventListener('click', event => {
       const remove = event.target.closest('[data-remove-line]');
@@ -533,7 +609,7 @@
     document.querySelector('#investigation-form').addEventListener('submit', async event => {
       event.preventDefault();
       const button = document.querySelector('#investigate');
-      if (!model.value || model.disabled) {
+      if (executionMode.value !== 'deterministic' && (!model.value || model.disabled)) {
         showInvestigationNotice('Connect a model provider and select an available model before calculating the decision.', true);
         return;
       }
@@ -564,9 +640,17 @@
         claimId: document.querySelector('#claim-id').value.trim(),
         employeeNote: employeeNote || 'Investigate the submitted expense lines against policy and available evidence.',
         provider: provider.value,
-        model: model.value,
+        model: executionMode.value === 'deterministic' ? 'none' : model.value,
+        decisionMode: decisionMode.value,
+        executionMode: executionMode.value,
         claimInput,
       };
+      const requestFingerprint = JSON.stringify(payload);
+      if (requestFingerprint !== previousSubmission) {
+        previousSubmission = requestFingerprint;
+        previousIdempotencyKey = crypto.randomUUID();
+      }
+      payload.idempotencyKey = previousIdempotencyKey;
       try {
         const result = await request('/api/agent/investigations', {
           method: 'POST',
@@ -576,9 +660,10 @@
         renderDecision(result);
         const modelTurns = result.events.filter(item => item.type === 'MODEL_REQUEST_SENT').length;
         const toolCalls = result.events.filter(item => ['TOOL_INVOKED', 'RAG_QUERY_INVOKED'].includes(item.type)).length;
-        renderTimeline(result.events, { runId: result.runId, status: 'COMPLETED', summary: `Full investigation completed with ${modelTurns} model turn(s) and ${toolCalls} tool/RAG call(s).` });
+        renderTimeline(result.events, { ...result, summary: `Full investigation completed with ${modelTurns} model turn(s) and ${toolCalls} tool/RAG call(s).` });
         showInvestigationNotice('Full investigation completed. Eligible, pending, and rejected amounts reconcile to the claim total.');
         await refreshHistory();
+        await refreshNotifications();
       } catch (error) {
         showInvestigationNotice(error.message, true);
         if (error.body?.events?.length) {
@@ -591,11 +676,18 @@
     });
 
     loadExample(examplePicker.value);
-    request('/api/model/providers').then(configuration => {
-      if (configuration.available?.includes(configuration.active)) provider.value = configuration.active;
-      return refreshModels();
+    updateDecisionMode();
+    request('/api/model/preferences').then(preferences => {
+      if (['chatgpt-plan', 'ollama'].includes(preferences.provider)) provider.value = preferences.provider;
+      return refreshModels().then(async () => {
+        const option = [...model.options].find(item => item.value === preferences.model);
+        if (option) model.value = preferences.model;
+        if (model.value) await persistModelPreferences();
+        updateDecisionMode();
+      });
     }).catch(error => showNotice(error.message, true));
     refreshHistory().catch(() => {});
+    refreshNotifications().catch(() => {});
   </script>
 </body>
 </html>

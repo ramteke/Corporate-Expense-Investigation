@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol
 
 from .domain import EvidenceStatus
+from .evidence_providers import EvidenceProvider, configured_evidence_provider
+from .contracts import TOOL_INPUT_SCHEMAS
 from .storage import POLICY_SEEDS
 
 
@@ -26,6 +28,22 @@ class SampleClaim:
     lines: tuple[SampleLine, ...]
 
 
+class ClaimProvider(Protocol):
+    provider_id: str
+
+    def get_claim(self, claim_id: str) -> SampleClaim | None: ...
+
+
+class DemoClaimProvider:
+    provider_id = "demo"
+
+    def __init__(self, claims: dict[str, SampleClaim]) -> None:
+        self._claims = claims
+
+    def get_claim(self, claim_id: str) -> SampleClaim | None:
+        return self._claims.get(claim_id)
+
+
 @dataclass
 class ToolState:
     claim_id: str = ""
@@ -36,6 +54,8 @@ class ToolState:
     approvals: dict[str, EvidenceStatus] | None = None
     prior_matches: dict[str, str | None] | None = None
     observations: list[dict[str, Any]] | None = None
+    decision_mode: str = "authoritative-demo"
+    policy_evidence: dict[str, dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         self.policies = {} if self.policies is None else self.policies
@@ -43,6 +63,7 @@ class ToolState:
         self.approvals = {} if self.approvals is None else self.approvals
         self.prior_matches = {} if self.prior_matches is None else self.prior_matches
         self.observations = [] if self.observations is None else self.observations
+        self.policy_evidence = {} if self.policy_evidence is None else self.policy_evidence
 
 
 @dataclass(frozen=True)
@@ -59,7 +80,8 @@ class ToolResult:
 class ExpenseTools:
     """Allowlisted local demo claim and evidence tools used by the agent loop."""
 
-    def __init__(self) -> None:
+    def __init__(self, evidence_provider: EvidenceProvider | None = None) -> None:
+        self.evidence_provider = evidence_provider or configured_evidence_provider()
         self._claims = {
             "DEMO-HOTEL-CHANGE": SampleClaim(
                 "DEMO-HOTEL-CHANGE", "Hotel across a policy change",
@@ -85,42 +107,28 @@ class ExpenseTools:
                 "Hotel stay requiring an exception", (SampleLine("line-1", "Hotel", Decimal("8000"), "INR", "2026-09-30"),),
             ),
         }
-        self._receipts = {
-            "DEMO-HOTEL-CHANGE:line-1": EvidenceStatus.VERIFIED,
-            "DEMO-HOTEL-CHANGE:line-2": EvidenceStatus.VERIFIED,
-            "DEMO-MEALS-CAP:line-1": EvidenceStatus.VERIFIED,
-            "DEMO-TAXI-RECEIPT:line-1": EvidenceStatus.MISSING,
-            "DEMO-AIRFARE-DUP:line-1": EvidenceStatus.VERIFIED,
-            "DEMO-HOTEL-DENIED:line-1": EvidenceStatus.VERIFIED,
-        }
-        self._approvals = {
-            "DEMO-HOTEL-CHANGE:line-1": EvidenceStatus.MISSING,
-            "DEMO-HOTEL-CHANGE:line-2": EvidenceStatus.MISSING,
-            "DEMO-HOTEL-DENIED:line-1": EvidenceStatus.DENIED,
-        }
-        self._prior_payments = {"DEMO-AIRFARE-DUP:line-1": "DEMO-PAYMENT-2026-044"}
+        self.claim_provider: ClaimProvider = DemoClaimProvider(self._claims)
 
     def samples(self) -> list[dict[str, str]]:
         return [{"claimId": claim.claim_id, "label": claim.label, "employeeNote": claim.sample_note}
                 for claim in self._claims.values()]
 
     def call(self, name: str, args: dict[str, Any], claim_id: str, state: ToolState) -> ToolResult:
-        if name == "load_claim":
-            return self._load_claim(claim_id, state)
-        if name == "policy_search":
-            return self._policy_search(args, state)
-        if name == "receipt_lookup":
-            return self._receipt_lookup(args, claim_id, state)
-        if name == "approval_lookup":
-            return self._approval_lookup(args, claim_id, state)
-        if name == "prior_payment_lookup":
-            return self._prior_lookup(args, claim_id, state)
-        raise ValueError("Tool is not in the allowlist.")
+        if name not in TOOL_INPUT_SCHEMAS:
+            raise ValueError("Tool is not in the allowlist.")
+        handlers = {
+            "load_claim": lambda: self._load_claim(claim_id, state),
+            "policy_search": lambda: self._policy_search(args, state),
+            "receipt_lookup": lambda: self._receipt_lookup(args, claim_id, state),
+            "approval_lookup": lambda: self._approval_lookup(args, claim_id, state),
+            "prior_payment_lookup": lambda: self._prior_lookup(args, claim_id, state),
+        }
+        return handlers[name]()
 
     def _load_claim(self, claim_id: str, state: ToolState) -> ToolResult:
         if state.claim is not None:
             raise ValueError("Claim was already loaded.")
-        claim = self._claims.get(claim_id)
+        claim = self.claim_provider.get_claim(claim_id)
         if state.submitted_claim:
             source = state.submitted_claim
             lines = tuple(SampleLine(str(item["expenseId"]), str(item["expenseType"]), Decimal(str(item["claimedAmount"])),
@@ -156,7 +164,10 @@ class ExpenseTools:
     def _receipt_lookup(self, args: dict[str, Any], claim_id: str, state: ToolState) -> ToolResult:
         line = self._require_line(args, state)
         submitted = _submitted_line(line.line_ref, state)
-        status = EvidenceStatus(submitted["receiptStatus"]) if submitted and submitted.get("receiptRequired") and submitted.get("receiptStatus") else self._receipts.get(f"{claim_id}:{line.line_ref}", EvidenceStatus.SOURCE_UNAVAILABLE)
+        fixture_ref = _fixture_line_ref(claim_id, line.line_ref, state, self.evidence_provider, "receipt_status")
+        status = (EvidenceStatus(submitted["receiptStatus"])
+                  if state.decision_mode == "simulation" and submitted and submitted.get("receiptRequired") and submitted.get("receiptStatus")
+                  else self.evidence_provider.receipt_status(claim_id, fixture_ref))
         state.receipts[line.line_ref] = status
         return ToolResult(tool="receipt_lookup", component_type="TOOL", actor="SampleReceiptTool",
                           recipient="InvestigationAgent", summary=f"Receipt tool returned {status.value} for {line.line_ref}.",
@@ -166,7 +177,10 @@ class ExpenseTools:
     def _approval_lookup(self, args: dict[str, Any], claim_id: str, state: ToolState) -> ToolResult:
         line = self._require_line(args, state)
         submitted = _submitted_line(line.line_ref, state)
-        status = EvidenceStatus(submitted["approvalStatus"]) if submitted and submitted.get("approvalRequired") and submitted.get("approvalStatus") else self._approvals.get(f"{claim_id}:{line.line_ref}", EvidenceStatus.SOURCE_UNAVAILABLE)
+        fixture_ref = _fixture_line_ref(claim_id, line.line_ref, state, self.evidence_provider, "approval_status")
+        status = (EvidenceStatus(submitted["approvalStatus"])
+                  if state.decision_mode == "simulation" and submitted and submitted.get("approvalRequired") and submitted.get("approvalStatus")
+                  else self.evidence_provider.approval_status(claim_id, fixture_ref))
         state.approvals[line.line_ref] = status
         return ToolResult(tool="approval_lookup", component_type="TOOL", actor="SampleApprovalTool",
                           recipient="InvestigationAgent", summary=f"Approval tool returned {status.value} for {line.line_ref}.",
@@ -176,8 +190,11 @@ class ExpenseTools:
     def _prior_lookup(self, args: dict[str, Any], claim_id: str, state: ToolState) -> ToolResult:
         line = self._require_line(args, state)
         submitted = _submitted_line(line.line_ref, state)
-        reference = (f"Manual prior-payment fixture for {line.line_ref}" if submitted and submitted.get("previouslyReimbursed")
-                     else None if submitted else self._prior_payments.get(f"{claim_id}:{line.line_ref}"))
+        fixture_ref = _fixture_line_ref(claim_id, line.line_ref, state, self.evidence_provider, "prior_payment")
+        reference = (f"Simulation prior-payment override for line {line.line_ref}"
+                     if state.decision_mode == "simulation" and submitted and submitted.get("previouslyReimbursed")
+                     else None if state.decision_mode == "simulation" and submitted
+                     else self.evidence_provider.prior_payment(claim_id, fixture_ref))
         state.prior_matches[line.line_ref] = reference
         result: dict[str, Any] = {"lineRef": line.line_ref, "previouslyReimbursed": reference is not None, "source": "Local demo fixture"}
         if reference:
@@ -200,3 +217,23 @@ def _submitted_line(line_ref: str, state: ToolState) -> dict[str, Any] | None:
     if not state.submitted_claim:
         return None
     return next((line for line in state.submitted_claim.get("lines", []) if str(line.get("expenseId")) == line_ref), None)
+
+
+def _fixture_line_ref(claim_id: str, line_ref: str, state: ToolState, provider: EvidenceProvider, method: str) -> str:
+    if provider.provider_id != "demo":
+        return line_ref
+    try:
+        result = getattr(provider, method)(claim_id, line_ref)
+    except Exception:
+        return line_ref
+    if result is not EvidenceStatus.SOURCE_UNAVAILABLE and result is not None:
+        return line_ref
+    if state.claim is None or state.submitted_claim is None:
+        return line_ref
+    index = next((i for i, line in enumerate(state.claim.lines, 1) if line.line_ref == line_ref), None)
+    canonical = f"line-{index}" if index is not None else line_ref
+    try:
+        result = getattr(provider, method)(claim_id, canonical)
+    except Exception:
+        return line_ref
+    return canonical if result is not EvidenceStatus.SOURCE_UNAVAILABLE and result is not None else line_ref

@@ -12,11 +12,28 @@ class PolicyRAG:
     def __init__(self, database_path: str) -> None:
         self.database_path = database_path
 
-    def retrieve(self, category: str, expense_date: str, question: str) -> tuple[list[dict[str, Any]], str]:
+    def retrieve_evidence(self, category: str, expense_date: str, question: str) -> dict[str, Any]:
         words = list(dict.fromkeys(re.findall(r"[\w]+", f"{category} {question}".lower())))
         match = " OR ".join(word for word in words if len(word) > 1)
         with closing(sqlite3.connect(self.database_path, timeout=10)) as connection:
             connection.row_factory = sqlite3.Row
+            applicable = connection.execute(
+                """SELECT * FROM policy_clauses
+                   WHERE lower(category) = lower(?) AND effective_from <= ? AND effective_to >= ?
+                   ORDER BY effective_from DESC, clause_id""",
+                (category, expense_date, expense_date),
+            ).fetchall()
+            if not applicable:
+                return {"status": "INSUFFICIENT_EVIDENCE", "reason": "No policy clause applies to this category and date.",
+                        "clauses": [], "retriever": "SQLite FTS5 / category-date filter"}
+
+            effective = [_clause(row) for row in applicable]
+            policy_fields = ("capAmount", "capCurrency", "capUnit", "reimbursable", "receiptRequired", "approvalRequired", "approvalAuthority")
+            signatures = {tuple(item[field] for field in policy_fields) for item in effective}
+            if len(signatures) > 1:
+                return {"status": "CONTRADICTORY", "reason": "Overlapping effective policy clauses disagree on reimbursement requirements.",
+                        "clauses": effective, "retriever": "SQLite category-date conflict check"}
+
             if match:
                 rows = connection.execute(
                     """SELECT c.* FROM policy_clause_fts
@@ -27,16 +44,16 @@ class PolicyRAG:
                     (match, category, expense_date, expense_date),
                 ).fetchall()
                 if rows:
-                    return [_clause(row) for row in rows], "SQLite FTS5"
+                    return {"status": "SUFFICIENT", "reason": None,
+                            "clauses": [_clause(row) for row in rows], "retriever": "SQLite FTS5"}
 
-            # Effective-date/category filtering is a deterministic fallback when a query has no text match.
-            rows = connection.execute(
-                """SELECT * FROM policy_clauses
-                   WHERE lower(category) = lower(?) AND effective_from <= ? AND effective_to >= ?
-                   ORDER BY effective_from DESC LIMIT 5""",
-                (category, expense_date, expense_date),
-            ).fetchall()
-            return [_clause(row) for row in rows], "SQLite category/date fallback"
+            return {"status": "SUFFICIENT", "reason": "Text search found no clause; the applicable category/date clause was used.",
+                    "clauses": effective[:5], "retriever": "SQLite category/date fallback"}
+
+    def retrieve(self, category: str, expense_date: str, question: str) -> tuple[list[dict[str, Any]], str]:
+        """Compatibility wrapper retained for callers that only need clauses and source."""
+        evidence = self.retrieve_evidence(category, expense_date, question)
+        return evidence["clauses"], evidence["retriever"]
 
 
 def _clause(row: sqlite3.Row) -> dict[str, Any]:

@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from .domain import EvidenceStatus, ExpenseLine, ReimbursementRuleEngine
+from .contracts import TOOL_DEFINITIONS, ToolOutcome, execute_tool
 from .model_access import ModelAccess
 from .rag import PolicyRAG
 from .storage import WorkflowStore
+from .storage import IdempotencyConflict, OperationInProgress
 from .tools import ExpenseTools, ToolState
 
 MAX_MODEL_TURNS = 20
@@ -20,13 +24,7 @@ check prior reimbursement, and check any evidence required by policy. Never calc
 or invent evidence. Return {\"action\":\"call_tool\",\"tool\":\"...\",\"arguments\":{...}}
 or {\"action\":\"finish\",\"summary\":\"...\"}. Finish only when required lookups are complete."""
 
-AVAILABLE_TOOLS = [
-    {"name": "load_claim", "description": "Load the selected local demo claim", "arguments": {}},
-    {"name": "policy_search", "description": "Search date-effective policy clauses using SQLite FTS5", "arguments": {"lineRef": "line-1", "question": "cap, evidence, exception"}},
-    {"name": "receipt_lookup", "description": "Look up required receipt evidence", "arguments": {"lineRef": "line-1"}},
-    {"name": "approval_lookup", "description": "Look up required exception approval", "arguments": {"lineRef": "line-1"}},
-    {"name": "prior_payment_lookup", "description": "Check for a prior reimbursement", "arguments": {"lineRef": "line-1"}},
-]
+AVAILABLE_TOOLS = TOOL_DEFINITIONS
 
 
 class AgentError(RuntimeError):
@@ -43,25 +41,43 @@ class ExpenseInvestigator:
 
     def investigate(self, request: dict[str, str]) -> dict[str, Any]:
         run_id = str(uuid.uuid4())
-        state = ToolState(claim_id=request["claimId"], submitted_claim=request.get("claimInput"))
+        state = ToolState(claim_id=request["claimId"], submitted_claim=request.get("claimInput"),
+                          decision_mode=request.get("decisionMode", "authoritative-demo"))
         provider, model = request["provider"], request["model"]
-        self.store.start_run(run_id, 0)
+        idempotency_key = request.get("idempotencyKey")
+        if idempotency_key:
+            idempotency_payload = {key: value for key, value in request.items() if key != "idempotencyKey"}
+            try:
+                cached = self.store.begin_idempotent_request(idempotency_key, idempotency_payload, run_id)
+            except (IdempotencyConflict, OperationInProgress):
+                raise
+            if cached is not None:
+                return cached
+        self.store.start_run(run_id, 0, state.decision_mode, request.get("executionMode", "model-assisted"))
         self.store.append_event(run_id, stage="REQUEST", event_type="REQUEST_RECEIVED", status="COMPLETED",
             component_type="API", actor="Browser UI", recipient="Python HTTP API",
             summary="Investigation request received.", details={"sent": {
                 "claimId": "[redacted]", "employeeNote": "[redacted]", "provider": provider, "model": model,
                 "claimLineCount": len((request.get("claimInput") or {}).get("lines", [])),
-                "claimFields": ["expenseType", "claimedAmount", "currency", "expenseDate", "policyCap", "evidence statuses"]}})
+                "claimFields": ["expenseType", "claimedAmount", "currency", "expenseDate"],
+                "decisionMode": state.decision_mode,
+                "executionMode": request.get("executionMode", "model-assisted")}})
         self.store.append_event(run_id, stage="VALIDATION", event_type="INPUT_VALIDATED", status="COMPLETED",
             component_type="VALIDATOR", actor="Python request validator", recipient="Investigation agent",
             summary="Claim input and model selection passed validation.", details={"validated": {
                 "claimId": "[redacted]", "employeeNote": "[redacted]", "claimLineCount": len((request.get("claimInput") or {}).get("lines", [])),
-                "provider": provider, "model": model}})
+                "provider": provider, "model": model, "decisionMode": state.decision_mode,
+                "executionMode": request.get("executionMode", "model-assisted")}})
         self.store.append_event(run_id, stage="AGENT", event_type="AGENT_STARTED", status="IN_PROGRESS",
             component_type="AGENT", actor="Python HTTP API", recipient="Investigation agent",
             summary="Agent received the validated claim and started choosing policy and evidence lookups.",
             details={"received": _safe_claim_input(request.get("claimInput"))})
         try:
+            execution_mode = request.get("executionMode", "model-assisted")
+            if execution_mode == "deterministic":
+                self._run_deterministic(run_id, state, request["claimId"])
+                summary = "Deterministic investigation completed without model-selected actions."
+                return self._decide(run_id, request, state, summary)
             summary = ""
             for turn in range(1, MAX_MODEL_TURNS + 1):
                 missing = self._missing(state)
@@ -73,13 +89,16 @@ class ExpenseInvestigator:
                         "instructions": "tool-selection policy", "employeeNote": "[redacted]",
                         "toolObservationCount": len(state.observations), "requiredLookupCount": len(missing),
                         "availableTools": [tool["name"] for tool in AVAILABLE_TOOLS]}})
+                started = time.perf_counter()
                 try:
                     answer = self.models.respond(provider, model, prompt, INSTRUCTIONS)
                     action = self._parse_action(answer)
                 except Exception as error:
                     self.store.append_event(run_id, stage="MODEL", event_type="MODEL_REQUEST_FAILED", status="FAILED",
                         component_type="MODEL", actor=f"{provider} / {model}", recipient="Investigation agent",
-                        summary="Model request failed or returned an invalid action.", details={"turn": turn})
+                        summary="Model request failed or returned an invalid action.",
+                        details={"turn": turn, "attempt": 1,
+                                 "durationMs": round((time.perf_counter() - started) * 1000)})
                     if isinstance(error, ValueError):
                         state.observations.append({"error": "Return one valid JSON tool action."})
                         continue
@@ -88,7 +107,8 @@ class ExpenseInvestigator:
                     component_type="MODEL", actor=f"{provider} / {model}", recipient="Investigation agent",
                     summary=f"Model returned {'a tool choice' if action['action'] == 'call_tool' else 'a finish action'}.",
                     details={"turn": turn, "received": {"action": action["action"], "tool": action.get("tool", "none"),
-                        "arguments": _safe_action_arguments(action.get("arguments", {}), state)}})
+                        "arguments": _safe_action_arguments(action.get("arguments", {}), state)},
+                        "attempt": 1, "durationMs": round((time.perf_counter() - started) * 1000)})
                 if action["action"] == "finish":
                     if self._missing(state):
                         state.observations.append({"requiredLookupsRemaining": self._missing(state)})
@@ -100,6 +120,10 @@ class ExpenseInvestigator:
                     summary = self._safe_text(action.get("summary", ""))
                     break
                 self._execute_tool(run_id, action, state, turn, request["claimId"])
+                if state.observations and state.observations[-1].get("outcome") in {
+                    "BUSINESS_REJECTION", "TEMPORARY_FAILURE", "OUTCOME_UNKNOWN"
+                }:
+                    raise AgentError(run_id, "A required tool operation did not complete; the agent will not retry it through another model turn.")
             else:
                 raise AgentError(run_id, "Agent reached its tool-call limit before finishing.")
             return self._decide(run_id, request, state, summary)
@@ -124,43 +148,95 @@ class ExpenseInvestigator:
             status="IN_PROGRESS", component_type=component, actor="Investigation agent",
             recipient="SQLite FTS5 Policy RAG" if component == "RAG" else name,
             summary=f"Agent invoked {name}.", details={"turn": turn, "sent": _safe_tool_input(name, args, state)})
-        try:
-            result = self.tools.call(name, args, claim_id, state)
-        except Exception:
-            state.observations.append({"tool": name, "error": "Lookup failed; retry or choose another tool."})
+        operation_id = f"{run_id}:{turn}:{name}"
+        source = ("SQLite FTS5 Policy RAG" if name == "policy_search"
+                  else self.tools.evidence_provider.provider_id if name in {"receipt_lookup", "approval_lookup", "prior_payment_lookup"}
+                  else "Local claim catalog")
+        envelope = execute_tool(name, args, lambda: self._invoke_tool(name, args, claim_id, state),
+                                source=source,
+                                operation_id=operation_id,
+                                authorization_context={"decisionMode": state.decision_mode})
+        event_metadata = {"operationId": envelope.operation_id, "outcome": envelope.outcome.value,
+                          "attempts": envelope.attempts, "durationMs": envelope.duration_ms,
+                          "retryPolicy": envelope.retry_policy, "observedAt": envelope.observed_at}
+        if envelope.outcome != ToolOutcome.SUCCESS:
+            state.observations.append({"tool": name, "error": envelope.message or "Lookup failed.",
+                                       "outcome": envelope.outcome.value, "operationId": envelope.operation_id})
             self.store.append_event(run_id, stage=component, event_type="TOOL_CALL_FAILED", status="FAILED",
                 component_type=component, actor=name, recipient="Investigation agent",
-                summary=f"{name} failed; agent may retry.", details={"turn": turn, "tool": name,
-                    "sent": _safe_tool_input(name, args, state), "received": {"status": "FAILED", "error": "[details withheld]"}})
+                summary=f"{name} returned {envelope.outcome.value.lower().replace('_', ' ')}.",
+                details={"turn": turn, "tool": name, **event_metadata,
+                    "sent": _safe_tool_input(name, args, state),
+                    "received": {"status": envelope.outcome.value, "errorCode": envelope.error_code,
+                                 "error": "[details withheld]"}})
             return
-        self._record_tool_result(run_id, name, args, result, state, component, turn)
+        self._record_tool_result(run_id, name, args, envelope.data, state, component, turn, event_metadata)
 
-    def _record_tool_result(self, run_id: str, name: str, args: dict[str, Any], result: Any,
-                            state: ToolState, component: str, turn: int) -> None:
-        if name == "policy_search":
-            line = self.tools._require_line(args, state)
-            clauses, method = self.rag.retrieve(line.expense_type, line.expense_date, str(args.get("question", "policy")))
+    def _invoke_tool(self, name: str, args: dict[str, Any], claim_id: str, state: ToolState) -> Any:
+        result = self.tools.call(name, args, claim_id, state)
+        if name != "policy_search":
+            return result
+        line = self.tools._require_line(args, state)
+        evidence = self.rag.retrieve_evidence(line.expense_type, line.expense_date,
+                                              str(args.get("question", "policy cap and required evidence")))
+        state.policy_evidence[line.line_ref] = evidence
+        if evidence["status"] == "SUFFICIENT":
+            clauses = evidence["clauses"]
             submitted = next((item for item in (state.submitted_claim or {}).get("lines", [])
                               if str(item.get("expenseId")) == line.line_ref), None)
-            if clauses and submitted:
+            if state.decision_mode == "simulation" and clauses and submitted:
                 clause = dict(clauses[0])
                 if "policyCap" in submitted:
                     clause["capAmount"] = str(submitted["policyCap"]) if submitted["policyCap"] is not None else None
-                    clause["capUnit"] = "USER_ENTERED" if submitted["policyCap"] is not None else "NONE"
+                    clause["capUnit"] = "SIMULATION_OVERRIDE" if submitted["policyCap"] is not None else "NONE"
                 for field in ("reimbursable", "receiptRequired", "approvalRequired"):
                     if field in submitted:
                         clause[field] = bool(submitted[field])
                 clauses[0] = clause
             self.tools.store_policy_result(line.line_ref, clauses, state)
-            visible = {"lineRef": line.line_ref, "clauses": clauses, "retriever": method}
-            summary = f"Policy RAG returned {len(clauses)} applicable clause(s) for {line.expense_type}."
-            details = {"query": {"category": line.expense_type, "expenseDate": line.expense_date,
-                        "questionProvided": bool(args.get("question"))},
+        result = replace(result, visible_result={"lineRef": line.line_ref, **evidence})
+        return result
+
+    def _run_deterministic(self, run_id: str, state: ToolState, claim_id: str) -> None:
+        self.store.append_event(run_id, stage="AGENT", event_type="DETERMINISTIC_MODE_STARTED", status="COMPLETED",
+            component_type="AGENT", actor="Python investigation orchestrator", recipient="Local tools",
+            summary="Required lookups will run in deterministic order; no model action selection is used.",
+            details={"executionMode": "deterministic"})
+        turn = 0
+        while True:
+            missing = self._missing(state)
+            if not missing:
+                return
+            turn += 1
+            line_count = len(state.claim.lines) if state.claim else 0
+            if turn > 1 + line_count * 4:
+                raise AgentError(run_id, "Deterministic investigation exceeded its lookup bound.")
+            lookup, _, line_ref = missing[0].partition(":")
+            args = {} if lookup == "load_claim" else {"lineRef": line_ref}
+            if lookup == "policy_search":
+                args["question"] = "policy cap required receipt and approval evidence"
+            self.store.append_event(run_id, stage="AGENT", event_type="DETERMINISTIC_ACTION_SELECTED", status="COMPLETED",
+                component_type="AGENT", actor="Python investigation orchestrator", recipient=lookup,
+                summary=f"Deterministic workflow selected required lookup {lookup}.",
+                details={"turn": turn, "tool": lookup, "lineNumber": _line_number(line_ref, state)})
+            self._execute_tool(run_id, {"tool": lookup, "arguments": args}, state, turn, claim_id)
+            if state.observations and state.observations[-1].get("outcome") in {"BUSINESS_REJECTION", "TEMPORARY_FAILURE", "OUTCOME_UNKNOWN"}:
+                raise AgentError(run_id, "A required lookup failed; no recommendation was produced.")
+
+    def _record_tool_result(self, run_id: str, name: str, args: dict[str, Any], result: Any,
+                            state: ToolState, component: str, turn: int,
+                            operation_metadata: dict[str, Any] | None = None) -> None:
+        if name == "policy_search":
+            visible = result.visible_result
+            summary = f"Policy retrieval returned {visible['status'].lower().replace('_', ' ')} evidence from {len(visible['clauses'])} clause(s)."
+            details = {"query": {"category": visible.get("clauses", [{}])[0].get("category") if visible.get("clauses") else "submitted expense category",
+                                 "questionProvided": bool(args.get("question"))},
+                       "evidenceStatus": visible["status"], "reason": visible.get("reason"),
                        "received": [{"clauseId": c["clauseId"], "policyId": c["policyId"], "version": c["version"],
                            "effectiveFrom": c["effectiveFrom"], "effectiveTo": c["effectiveTo"], "capAmount": c["capAmount"],
                            "capCurrency": c["capCurrency"], "capUnit": c["capUnit"], "reimbursable": c["reimbursable"],
                            "receiptRequired": c["receiptRequired"], "approvalRequired": c["approvalRequired"],
-                           "clauseText": c["clauseText"]} for c in clauses], "retriever": method}
+                           "clauseText": c["clauseText"]} for c in visible["clauses"]], "retriever": visible["retriever"]}
             actor = "SQLite FTS5 Policy RAG"
         else:
             visible, summary, actor = result.visible_result, result.summary, result.actor
@@ -171,12 +247,15 @@ class ExpenseInvestigator:
         self.store.append_event(run_id, stage=component,
             event_type="RAG_RESULT_RETURNED" if component == "RAG" else "TOOL_RESULT_RETURNED",
             status="COMPLETED", component_type=component, actor=actor, recipient="Investigation agent",
-            summary=summary, details=details)
+            summary=summary, details={**details, **(operation_metadata or {})})
 
     def _decide(self, run_id: str, request: dict[str, str], state: ToolState, summary: str) -> dict[str, Any]:
         decisions = []
         rule_decisions = []
         for index, line in enumerate(state.claim.lines, 1):
+            policy_result = state.policy_evidence.get(line.line_ref, {})
+            if policy_result.get("status") != "SUFFICIENT":
+                raise AgentError(run_id, "Policy evidence is insufficient or contradictory; no reimbursement recommendation was produced.")
             clause = state.policies[line.line_ref]
             cap = Decimal(clause["capAmount"]) if clause["capAmount"] is not None else None
             if cap is not None and clause["capCurrency"].upper() != line.currency.upper():
@@ -228,11 +307,14 @@ class ExpenseInvestigator:
             summary="Investigation completed; the decision is ready.",
             details={"sent": {"lineCount": len(decisions), "decisionFields": ["eligibleAmount", "pendingAmount",
                 "rejectedAmount", "reason", "policyClause", "evidenceReferences", "followUp"]}})
-        self.store.finish_run(run_id, "COMPLETED", "Investigation completed.")
-        return {"runId": run_id, "claimId": state.claim.claim_id, "provider": request["provider"], "model": request["model"],
+        result = {"runId": run_id, "status": "COMPLETED", "summary": "Investigation completed.",
+            "claimId": state.claim.claim_id, "provider": request["provider"], "model": request["model"],
+            "decisionMode": state.decision_mode, "executionMode": request.get("executionMode", "model-assisted"),
             "agentSummary": summary, "totalClaimed": float(claimed), "totalEligible": float(eligible),
             "totalPending": float(pending), "totalRejected": float(rejected),
             "lines": decisions, "events": self.store.events(run_id)}
+        self.store.finish_run(run_id, "COMPLETED", "Investigation completed.", result)
+        return result
 
     def _missing(self, state: ToolState) -> list[str]:
         if state.claim is None:
@@ -240,9 +322,14 @@ class ExpenseInvestigator:
         missing = []
         for line in state.claim.lines:
             ref = line.line_ref
+            evidence = state.policy_evidence.get(ref)
+            if evidence is None:
+                missing.append(f"policy_search:{ref}")
+                continue
+            if evidence.get("status") != "SUFFICIENT":
+                continue
             clause = state.policies.get(ref)
             if clause is None:
-                missing.append(f"policy_search:{ref}")
                 continue
             if ref not in state.prior_matches:
                 missing.append(f"prior_payment_lookup:{ref}")

@@ -27,7 +27,7 @@ class OllamaProvider:
         self.base_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 
     def list_models(self) -> list[dict[str, str]]:
-        result = _json_request("GET", f"{self.base_url}/api/tags")
+        result = _json_request("GET", f"{self.base_url}/api/tags", timeout_seconds=10)
         return [
             {"id": item.get("name", ""), "name": item.get("name", "")}
             for item in result.get("models", [])
@@ -39,7 +39,8 @@ class OllamaProvider:
         if instructions:
             messages.append({"role": "system", "content": instructions})
         messages.append({"role": "user", "content": text})
-        result = _json_request("POST", f"{self.base_url}/api/chat", {"model": model, "stream": False, "messages": messages})
+        timeout_seconds = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "90"))
+        result = _json_request("POST", f"{self.base_url}/api/chat", {"model": model, "stream": False, "messages": messages}, timeout_seconds=timeout_seconds)
         return str(result.get("message", {}).get("content", ""))
 
 
@@ -60,19 +61,22 @@ class ChatGPTPlanProvider:
         return self._request("DELETE", "/session")
 
     def list_models(self) -> list[dict[str, str]]:
-        result = self._request("GET", "/models")
+        result = self._request("GET", "/models", timeout_seconds=15)
         models = result.get("models", [])
         preferred = os.environ.get("CHATGPT_MODEL", "gpt-6-luna").lower()
         return sorted(models, key=lambda model: model.get("id", "").lower() != preferred)
 
     def respond(self, model: str, text: str, instructions: str) -> str:
-        result = self._request("POST", "/responses", {"model": model, "input": text, "instructions": instructions})
+        timeout_seconds = float(os.environ.get("CHATGPT_TIMEOUT_SECONDS", "60"))
+        result = self._request("POST", "/responses", {"model": model, "input": text, "instructions": instructions}, timeout_seconds=timeout_seconds)
         return str(result.get("text", ""))
 
-    def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(self, method: str, path: str, body: dict[str, Any] | None = None,
+                 timeout_seconds: float = 10) -> dict[str, Any]:
         if not self.bridge_token:
             raise ModelAccessError("The local ChatGPT bridge token is not configured. Start the app with start-local.ps1.")
-        return _json_request(method, self.base_url + path, body, {"Authorization": f"Bearer {self.bridge_token}"})
+        return _json_request(method, self.base_url + path, body,
+                             {"Authorization": f"Bearer {self.bridge_token}"}, timeout_seconds)
 
 
 class ModelAccess:
@@ -106,7 +110,7 @@ class ModelAccess:
 
 
 def _json_request(method: str, url: str, body: dict[str, Any] | None = None,
-                  headers: dict[str, str] | None = None) -> dict[str, Any]:
+                  headers: dict[str, str] | None = None, timeout_seconds: float = 10) -> dict[str, Any]:
     request_headers = {"Accept": "application/json", **(headers or {})}
     data = None
     if body is not None:
@@ -114,7 +118,7 @@ def _json_request(method: str, url: str, body: dict[str, Any] | None = None,
         request_headers["Content-Type"] = "application/json"
     request = Request(url, data=data, headers=request_headers, method=method)
     try:
-        with urlopen(request, timeout=180) as response:
+        with urlopen(request, timeout=timeout_seconds) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         # Do not include provider response bodies; they may contain user or account data.

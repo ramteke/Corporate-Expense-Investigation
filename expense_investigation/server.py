@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
+import time
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,12 +16,15 @@ from .agent import AgentError, ExpenseInvestigator
 from .domain import EvidenceStatus, ExpenseLine, ReimbursementRuleEngine
 from .model_access import ModelAccess
 from .rag import PolicyRAG
-from .storage import WorkflowStore
+from .storage import IdempotencyConflict, OperationInProgress, WorkflowStore
 from .tools import ExpenseTools
 
 ROOT = Path(__file__).resolve().parent
 STORE = WorkflowStore()
 MODELS = ModelAccess()
+_saved_model_preferences = STORE.model_preferences()
+if _saved_model_preferences and _saved_model_preferences.get("provider") in MODELS.provider_ids():
+    MODELS.active_provider = _saved_model_preferences["provider"]
 TOOLS = ExpenseTools()
 AGENT = ExpenseInvestigator(STORE, TOOLS, PolicyRAG(str(STORE.path)), MODELS, ReimbursementRuleEngine())
 
@@ -34,7 +40,13 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
-            if path == "/api/model/providers":
+            if path == "/api/health":
+                self._json(200, {"status": "ok", "service": "expense-investigation", "storage": "sqlite"})
+            elif path == "/api/model/preferences":
+                self._json(200, STORE.model_preferences() or {"provider": MODELS.active_provider, "model": ""})
+            elif path == "/api/notifications":
+                self._json(200, STORE.notifications())
+            elif path == "/api/model/providers":
                 self._json(200, {"active": MODELS.active_provider, "available": MODELS.provider_ids()})
             elif path == "/api/model/models":
                 provider = parse_qs(parsed.query).get("provider", [MODELS.active_provider])[0]
@@ -64,6 +76,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/model/respond":
                 provider = parse_qs(urlparse(self.path).query).get("provider", [MODELS.active_provider])[0]
                 self._json(200, {"text": MODELS.respond(provider, body.get("model", ""), body.get("text", ""), body.get("instructions", ""))})
+            elif path == "/api/model/preferences":
+                preferences = STORE.save_model_preferences(str(body.get("provider", "")), str(body.get("model", "")))
+                MODELS.active_provider = preferences["provider"]
+                self._json(200, preferences)
             elif path == "/api/model/chatgpt/sign-in":
                 self._json(200, MODELS.chatgpt().sign_in())
             elif path == "/api/model/chatgpt/sign-out":
@@ -75,6 +91,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, _manual_decision(body))
             else:
                 self._json(404, {"message": "Not found."})
+        except OperationInProgress as error:
+            self._json(409, {"message": str(error)})
+        except IdempotencyConflict as error:
+            self._json(409, {"message": str(error)})
         except AgentError as error:
             details = STORE.run_details(error.run_id)
             self._json(error.status, {"message": str(error), "runId": error.run_id,
@@ -120,8 +140,6 @@ def _validate_agent_request(body: dict) -> dict[str, Any]:
         raise ValueError("Enter a claim ID up to 100 characters.")
     if not note or len(note) > 2000:
         raise ValueError("Enter an employee note of 1–2000 characters.")
-    if provider not in MODELS.provider_ids() or not model or len(model) > 160:
-        raise ValueError("Choose an available model provider and model.")
     claim_input = body.get("claimInput")
     if not isinstance(claim_input, dict) or not isinstance(claim_input.get("lines"), list) or not claim_input["lines"]:
         raise ValueError("Enter at least one expense line.")
@@ -131,22 +149,73 @@ def _validate_agent_request(body: dict) -> dict[str, Any]:
     for raw in claim_input["lines"]:
         if not isinstance(raw, dict):
             raise ValueError("Each expense line must be an object.")
+        expense_id = str(raw.get("expenseId", "")).strip()
+        expense_type = str(raw.get("expenseType", "")).strip()
+        expense_date = str(raw.get("expenseDate", "")).strip()
+        currency = str(raw.get("currency", "")).strip().upper()
+        if not expense_id or len(expense_id) > 100 or not expense_type or len(expense_type) > 60:
+            raise ValueError("Expense line ID and category are required and must be within their length limits.")
+        if not re.fullmatch(r"[A-Z]{3}", currency):
+            raise ValueError("Expense currency must be a three-letter code.")
+        try:
+            date.fromisoformat(expense_date)
+        except ValueError:
+            raise ValueError("Expense date must use YYYY-MM-DD format.") from None
         amount = Decimal(str(raw.get("claimedAmount", "")))
         cap = Decimal(str(raw["policyCap"])) if raw.get("policyCap") is not None else None
         if not amount.is_finite() or amount <= 0 or (cap is not None and (not cap.is_finite() or cap < 0)):
             raise ValueError("Expense amounts and policy caps must be valid positive amounts.")
-        validated_lines.append({**raw, "claimedAmount": str(amount), "policyCap": str(cap) if cap is not None else None})
-    return {"claimId": claim_id, "employeeNote": note, "provider": provider, "model": model,
-            "claimInput": {"businessPurpose": str(claim_input.get("businessPurpose", "")),
+        for field in ("receiptRequired", "approvalRequired", "reimbursable", "previouslyReimbursed"):
+            if field in raw and not isinstance(raw[field], bool):
+                raise ValueError(f"Expense line field '{field}' must be true or false.")
+        for field in ("receiptStatus", "approvalStatus"):
+            if raw.get(field) is not None and str(raw[field]) not in {"VERIFIED", "MISSING", "DENIED", "SOURCE_UNAVAILABLE"}:
+                raise ValueError(f"Expense line field '{field}' is not a recognized evidence status.")
+        validated_lines.append({
+            "expenseId": expense_id, "expenseType": expense_type, "expenseDate": expense_date,
+            "currency": currency, "claimedAmount": str(amount),
+            "policyCap": str(cap) if cap is not None else None,
+            "reimbursable": raw.get("reimbursable", True),
+            "receiptRequired": raw.get("receiptRequired", False),
+            "receiptStatus": raw.get("receiptStatus"),
+            "approvalRequired": raw.get("approvalRequired", False),
+            "approvalStatus": raw.get("approvalStatus"),
+            "previouslyReimbursed": raw.get("previouslyReimbursed", False),
+        })
+    decision_mode = str(body.get("decisionMode", "authoritative-demo"))
+    execution_mode = str(body.get("executionMode", "model-assisted"))
+    idempotency_key = body.get("idempotencyKey")
+    if idempotency_key is not None and (not isinstance(idempotency_key, str) or not 8 <= len(idempotency_key) <= 200):
+        raise ValueError("Idempotency key must contain 8 to 200 characters.")
+    if decision_mode not in {"authoritative-demo", "simulation"}:
+        raise ValueError("Choose authoritative demo or simulation mode.")
+    if execution_mode not in {"model-assisted", "deterministic"}:
+        raise ValueError("Choose model-assisted or deterministic execution.")
+    if execution_mode == "model-assisted" and (provider not in MODELS.provider_ids() or not model or len(model) > 160):
+        raise ValueError("Choose an available model provider and model.")
+    if execution_mode == "deterministic":
+        provider = provider if provider in MODELS.provider_ids() else "deterministic"
+        model = model or "none"
+    business_purpose = str(claim_input.get("businessPurpose", ""))
+    if len(business_purpose) > 500:
+        raise ValueError("Business purpose must be 500 characters or fewer.")
+    result = {"claimId": claim_id, "employeeNote": note, "provider": provider, "model": model,
+            "decisionMode": decision_mode, "executionMode": execution_mode,
+            "claimInput": {"businessPurpose": business_purpose,
                            "employeeNote": note, "lines": validated_lines}}
+    if idempotency_key:
+        result["idempotencyKey"] = idempotency_key
+    return result
 
 
 def _manual_decision(body: dict) -> dict:
+    if body.get("decisionMode") != "simulation":
+        raise ValueError("Manual rule-only decisions are simulation-only. Use the policy-backed investigation endpoint for an authoritative demo recommendation.")
     lines = body.get("lines")
     if not isinstance(lines, list) or not lines or len(lines) > 100:
         raise ValueError("Provide between 1 and 100 expense lines.")
     run_id = __import__("uuid").uuid4().__str__()
-    STORE.start_run(run_id, len(lines))
+    STORE.start_run(run_id, len(lines), "simulation", "manual-rules")
     STORE.append_event(run_id, stage="REQUEST", event_type="REQUEST_RECEIVED", status="COMPLETED",
         component_type="API", actor="Browser UI", recipient="Python HTTP API", summary="Manual decision request received.", details={})
     STORE.append_event(run_id, stage="VALIDATION", event_type="INPUT_VALIDATED", status="COMPLETED",
@@ -182,7 +251,8 @@ def _manual_decision(body: dict) -> dict:
     STORE.append_event(run_id, stage="OUTCOME", event_type="OUTCOME_PRODUCED", status="COMPLETED",
         component_type="API", actor="Python HTTP API", recipient="Browser UI", summary="Manual decision completed.", details={})
     STORE.finish_run(run_id, "COMPLETED", "Manual decision completed.")
-    return {"runId": run_id, "totalClaimed": float(claimed), "totalEligible": float(eligible),
+    return {"runId": run_id, "decisionMode": "simulation", "executionMode": "manual-rules",
+        "totalClaimed": float(claimed), "totalEligible": float(eligible),
         "totalPending": float(pending), "totalRejected": float(rejected), "lines": [x.to_dict() for x in results],
         "events": STORE.events(run_id)}
 
